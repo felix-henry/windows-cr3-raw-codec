@@ -8,6 +8,7 @@
 #include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,20 +28,48 @@ inline const wchar_t* L(const wchar_t* en, const wchar_t* de)
     return IsGermanUI() ? de : en;
 }
 
-inline std::wstring GetExecutableDir()
+inline std::wstring GetExecutablePath()
 {
     std::wstring path(MAX_PATH, L'\0');
-    DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    while (len >= path.size() - 1)
+    for (;;)
     {
+        const DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (len == 0)
+            return {};
+        if (len < path.size() - 1)
+        {
+            path.resize(len);
+            return path;
+        }
+        if (path.size() >= 32768)
+            return {};
         path.resize(path.size() * 2);
-        len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     }
-    if (len == 0)
-        return {};
-    path.resize(len);
+}
+
+inline std::wstring GetExecutableDir()
+{
+    const std::wstring path = GetExecutablePath();
     const size_t slash = path.find_last_of(L"\\/");
     return (slash == std::wstring::npos) ? std::wstring{} : path.substr(0, slash);
+}
+
+inline std::wstring GetSystemDirectoryPath()
+{
+    UINT size = MAX_PATH;
+    std::wstring dir(size, L'\0');
+    for (;;)
+    {
+        const UINT len = GetSystemDirectoryW(dir.data(), static_cast<UINT>(dir.size()));
+        if (len == 0)
+            return L"C:\\Windows\\System32";
+        if (len < dir.size())
+        {
+            dir.resize(len);
+            return dir;
+        }
+        dir.resize(len + 1);
+    }
 }
 
 inline bool IsProcessElevated()
@@ -80,20 +109,21 @@ inline int EnsureDirRecursive(const std::wstring& path)
 inline std::wstring ReadRegisteredDllPath(HKEY root)
 {
     const std::wstring keyPath = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kClsidCR3WICDecoderStr + L"\\InprocServer32";
-    wchar_t buf[MAX_PATH * 2]{};
-    DWORD size = sizeof(buf);
-    if (RegGetValueW(
-            root,
-            keyPath.c_str(),
-            nullptr,
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-            nullptr,
-            buf,
-            &size) == ERROR_SUCCESS)
+    DWORD bytes = 0;
+    const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY;
+    if (RegGetValueW(root, keyPath.c_str(), nullptr, flags, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes < sizeof(wchar_t))
     {
-        return std::wstring(buf);
+        return {};
     }
-    return {};
+
+    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(root, keyPath.c_str(), nullptr, flags, nullptr, buf.data(), &bytes) != ERROR_SUCCESS)
+        return {};
+
+    while (!buf.empty() && buf.back() == L'\0')
+        buf.pop_back();
+    return buf;
 }
 
 inline bool RunShellProcessWait(const std::wstring& exePath, const std::wstring& params, bool runAsAdmin, DWORD& exitCode)
@@ -249,6 +279,92 @@ inline void UnregisterUninstallEntry(HKEY regRoot)
     RegDeleteTreeW(regRoot, kLegacyInnoUninstallSubKey);
 }
 
+inline bool ReplaceLockedFileStep(const std::wstring& dst, DWORD err, DWORD& outErr);
+
+inline void CleanupLegacyFilesInPlace(const std::wstring& dir)
+{
+    if (!DirExists(dir))
+        return;
+
+    for (const wchar_t* legacyName : {L"unins000.exe", L"unins000.dat"})
+    {
+        const std::wstring path = dir + L"\\" + legacyName;
+        if (FileExists(path))
+        {
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileW(path.c_str()))
+            {
+                MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+    }
+
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*.old.*").c_str(), &ffd);
+    if (hFind == INVALID_HANDLE_VALUE)
+        return;
+
+    do
+    {
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            DeleteFileW((dir + L"\\" + ffd.cFileName).c_str());
+        }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+}
+
+// Removes all previous files and subdirectories under dir before a fresh install,
+// renaming any currently explorer-locked DLLs to *.old.* for cleanup on reboot.
+inline void CleanInstallDirectoryLockSafe(const std::wstring& dir, const std::wstring& skipFilePath = L"")
+{
+    if (!DirExists(dir))
+        return;
+
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &ffd);
+    if (hFind != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0)
+                continue;
+
+            const std::wstring full = dir + L"\\" + ffd.cFileName;
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                CleanInstallDirectoryLockSafe(full, skipFilePath);
+                RemoveDirectoryW(full.c_str());
+            }
+            else
+            {
+                if (!skipFilePath.empty() && _wcsicmp(full.c_str(), skipFilePath.c_str()) == 0)
+                    continue;
+
+                SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!DeleteFileW(full.c_str()))
+                {
+                    const DWORD err = GetLastError();
+                    const std::wstring name(ffd.cFileName);
+                    if (name.find(L".old.") != std::wstring::npos)
+                    {
+                        MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                    else
+                    {
+                        DWORD ignoredErr = 0;
+                        if (!ReplaceLockedFileStep(full, err, ignoredErr))
+                        {
+                            MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                        }
+                    }
+                }
+            }
+        } while (FindNextFileW(hFind, &ffd));
+        FindClose(hFind);
+    }
+}
+
 inline bool ReplaceLockedFileStep(const std::wstring& dst, DWORD err, DWORD& outErr)
 {
     if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
@@ -256,7 +372,10 @@ inline bool ReplaceLockedFileStep(const std::wstring& dst, DWORD err, DWORD& out
         outErr = err;
         return false;
     }
-    const std::wstring oldDst = dst + L".old." + std::to_wstring(GetTickCount64());
+
+    static std::atomic<uint64_t> oldSeq{0};
+    const uint64_t seq = ++oldSeq;
+    const std::wstring oldDst = dst + L".old." + std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(seq);
     if (MoveFileExW(dst.c_str(), oldDst.c_str(), MOVEFILE_REPLACE_EXISTING))
     {
         MoveFileExW(oldDst.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);

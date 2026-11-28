@@ -3,6 +3,18 @@
 Short, easy-to-read release descriptions used by GitHub Releases when a new version tag (`v*`) is pushed.  
 For full technical details, see [CHANGELOG.md](CHANGELOG.md).
 
+## v1.6.0
+
+Critical stability update fixing Windows Explorer crashes on `.CR3` folders and memory cards, plus reliability improvements across the codec, installers, and PowerShell updater.
+
+### ✨ What's New
+- **Fixed Windows Explorer crash:** Moved large internal LibRaw structures off the thread stack onto the heap, stopping `STATUS_STACK_OVERFLOW` (`0xc00000fd`) crashes when opening `.CR3` folders or inserting CFexpress / SD cards.
+- **Safer decoding & metadata handling:** Hardened COM calls, corrupted-file handling, EXIF/GPS parsing, and stream caching against edge-case crashes and out-of-memory conditions.
+- **Clean upgrades & per-user settings:** All installers (`Setup.exe`, `Install.exe`, `install.ps1`, `update.ps1`) now clear obsolete files from previous versions (such as `unins000.*`) before writing `v1.6.0`, registry settings under `HKCU\SOFTWARE\CR3WICCodec` work for non-admin installs, system installs clean up old per-user overrides, and `Uninstall.exe` avoids false reboot prompts when all codec DLLs were cleanly removed.
+- **Smarter `update.ps1`:** Automatically detects both user-only and system-wide installs and updates non-admin installs without elevation.
+
+**Full Changelog:** [`v1.5.1...v1.6.0`](https://github.com/felix-henry/windows-cr3-raw-codec/compare/v1.5.1...v1.6.0)
+
 ## v1.5.1
 
 Reliability and language update that replaces Inno Setup with a single native Windows installer, making installation smoother and avoiding common antivirus blocks.

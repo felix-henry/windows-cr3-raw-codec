@@ -3,6 +3,29 @@
 All notable technical changes to **Canon CR3 Native WIC Codec** are documented in this file.  
 For short, plain-English release notes used automatically on GitHub Releases (`v*`), see [RELEASES.md](RELEASES.md).
 
+## v1.6.0
+
+Major stability, Explorer-crash fix, and installer hardening release eliminating the critical Windows Explorer `STATUS_STACK_OVERFLOW` crash (`0xc00000fd`) on `RTWorkQ.dll` / `PhotoMetadataHandler.dll` threads and auditing every COM, stream, metadata, installer, and updater path.
+
+### What's New in v1.6.0
+
+- **Critical Fix: Windows Explorer `STATUS_STACK_OVERFLOW` (`0xc00000fd`) (`src/LibRawProcessor.cpp`)**
+  - Moved `LibRaw` processor instances (~769 KB `libraw_data_t` / `0xbbd50` bytes per frame) out of stack allocation in `LibRawProcessor::ReadHeader` and `LibRawProcessor::DecodeToImage` onto the heap via a shared `CreateConfiguredLibRaw` (`std::unique_ptr<LibRaw>`) helper with explicit `E_OUTOFMEMORY` checks.
+  - Prevents Explorer crashes when inserting CFexpress/SD cards or opening `.CR3` folders while `PhotoMetadataHandler.dll` runs on `RTWorkQ.dll` worker threads with tight stack limits; verified zero `__chkstk` probes ≥ 4 KB in `CR3WICCodec.dll` (largest frame: 1,472 bytes).
+- **COM ABI, Thread-Safety & Arithmetic Hardening (`src/`)**
+  - **`CR3Decoder.cpp` / `CR3Decoder.h` / `ComUtil.h`:** Added `GuardComBoundary` exception barrier around all allocating/locking COM entry points (never letting `std::bad_alloc` or C++ exceptions unwind across COM ABI boundaries), ensured COM initialization (`ComInitGuard`) before `CoCreateInstance(CLSID_WICImagingFactory)` on metadata/transform worker threads, isolated `CR3Decoder::Initialize` state swaps under `decoderMutex_`, moved `IWICMetadataBlockReader` COM calls outside `state_->mutex`, added `WINCODEC_ERR_NOTINITIALIZED` checks in `GetColorContexts`, and guarded `FloatToRational` / `WriteGpsCoordMeta` / `DownsampleHalf2x2To24bpp` against non-finite (`NaN`/`Inf`) EXIF values and integer overflows.
+  - **`WicIStreamDatastream.cpp`:** Fixed constructor `IStream` reference leak on allocation failure, eliminated signed/unsigned overflow when clamping `read()` against remaining stream bytes, guarded `seek()` against `INT64` addition overflow, added `errno == ERANGE` checks in `scanf_one()`, and invalidated cached stream cursor state on read errors.
+  - **`LibRawProcessor.cpp` & `DllMain.cpp` & `Registry.cpp`:** Added `HKCU` → `HKLM` lookup order in `ReadRegistryDwordOrDefault` (per-user tuning overrides), replaced heap vectors in `ExifTagCallback` with small fixed buffers, added stride/total-byte overflow guards and 64-bit `moov` box support in `ProbeStream`, replaced `std::call_once` with mutex+atomic retry in `EnsureLibRawLoaded` so transient load issues cannot poison a running host process, and unified `Registry.cpp` value writers.
+- **Installer, Uninstaller & PowerShell Hardening (`tools/`, `scripts/`)**
+  - **`tools/SetupCommon.h` & `tools/InstallCore.h`:** Added dynamic path helpers (`GetExecutablePath`, `GetSystemDirectoryPath`), full lock-safe target directory cleanup (`CleanInstallDirectoryLockSafe` wiping obsolete files such as legacy `unins000.exe`/`unins000.dat` and stale `*.old.*` before copying new files), collision-proof atomic `.old.<ticks>.<seq>` suffixes, stronger VC++ Redistributable checks (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`) + download size sanity validation, quiet-mode error propagation, and automatic cleanup of shadowing `HKCU` COM/Uninstall registrations and user-folder leftovers when installing machine-wide (`HKLM`).
+  - **`tools/setup_app.cpp` & `tools/install_app.cpp` & `tools/uninstall_app.cpp`:** Added payload relative-path traversal validation in `Setup.exe`, lock-safe script copying in `Install.exe`, and improved `Uninstall.exe` detection (checking `HKLM` Uninstall keys too and distinguishing genuine in-use DLLs from `Uninstall.exe` itself when reporting reboot cleanup).
+  - **`scripts/update.ps1`, `scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/build.ps1`:** Updated `update.ps1` to auto-detect both per-user (`HKCU` / `%LocalAppData%\Programs\CR3WICCodec`) and machine-wide (`HKLM` / `Program Files`) installs without requiring elevation for per-user updates; added lock-safe swapping and full dual-scope cleanup to `install.ps1` and `uninstall.ps1`; replaced Windows PowerShell `Compress-Archive` in `build.ps1` with explicit forward-slash `/` ZIP entries via `System.IO.Compression.ZipFile` to eliminate `Expand-Archive` path errors.
+- **Automated Low-Stack, Concurrency & CI E2E Verification (`tools/test_decoder.cpp`, `tests/run_tests.ps1`, `tests/test_releases.ps1`, `.github/workflows/build-release.yml`)**
+  - Added `--low-stack` (256 KB worker thread stack limit matching `RTWorkQ.dll`), 4-thread parallel low-stack stress testing, `--verify-16bit`, uninitialized COM contract checks, corrupt/truncated stream tests, transform/rect boundary tests, and re-initialization tests to `test_decoder.exe`.
+  - Organized repository test automation under `tests/` (`tests/run_tests.ps1`, `tests/test_releases.ps1`) and wired it into GitHub Actions (`x64` & `ARM64`) to run PowerShell AST validation, `RELEASES.md` extraction validation, `dumpbin` stack-frame audits (< 4 KB), `SHA256SUMS.txt` / portable ZIP verification, and live `Setup.exe` / Windows WIC / `HKCU` tuning / locked-DLL in-place upgrade / `update.ps1` / `Uninstall.exe` E2E tests.
+
+**Full Changelog:** [`v1.5.1...v1.6.0`](https://github.com/felix-henry/windows-cr3-raw-codec/compare/v1.5.1...v1.6.0)
+
 ## v1.5.1
 
 Reliability & localization release replacing the two-stage Inno Setup wrapper with a **self-contained native single-EXE installer** (eliminating `%TEMP%\*.tmp` `ShellExecuteEx code 5` antivirus/Defender blocks on Windows 11), fixing German umlauts across all native dialogs, and introducing a single dynamic Release Downloads template in `CHANGELOG.md`.

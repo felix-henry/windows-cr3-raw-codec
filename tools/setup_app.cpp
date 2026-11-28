@@ -120,6 +120,25 @@ InstallModeChoice PromptInstallMode(HINSTANCE hInstance, bool currentlyElevated,
     return InstallModeChoice::Cancel;
 }
 
+bool IsSafeRelativePayloadPath(const std::wstring& relPath)
+{
+    if (relPath.empty() || relPath.front() == L'\\' || relPath.front() == L'/' || relPath.find(L':') != std::wstring::npos)
+        return false;
+
+    size_t start = 0;
+    while (start <= relPath.size())
+    {
+        const size_t sep = relPath.find_first_of(L"\\/", start);
+        const std::wstring segment = (sep == std::wstring::npos) ? relPath.substr(start) : relPath.substr(start, sep - start);
+        if (segment.empty() || segment == L"." || segment == L"..")
+            return false;
+        if (sep == std::wstring::npos)
+            break;
+        start = sep + 1;
+    }
+    return true;
+}
+
 bool ExtractEmbeddedPayload(HINSTANCE hInstance, const std::wstring& targetDir, uint64_t& outWrittenBytes, std::wstring& outErrMsg)
 {
     HRSRC resInfo = FindResourceW(hInstance, MAKEINTRESOURCEW(101), RT_RCDATA);
@@ -198,6 +217,11 @@ bool ExtractEmbeddedPayload(HINSTANCE hInstance, const std::wstring& targetDir, 
 
         std::wstring relPath(reinterpret_cast<const wchar_t*>(rawBuf.data() + pos), nameChars);
         pos += nameBytes;
+        if (!IsSafeRelativePayloadPath(relPath))
+        {
+            outErrMsg = L"Unsafe payload path entry.";
+            return false;
+        }
 
         const uint32_t dataSize = ReadU32(rawBuf.data() + pos);
         pos += 4;
@@ -282,8 +306,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     {
         if (!currentlyElevated)
         {
-            wchar_t selfPath[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+            const std::wstring selfPath = cr3setup::GetExecutablePath();
+            if (selfPath.empty())
+            {
+                CoUninitialize();
+                return 1;
+            }
             std::wstring params = L"--allusers";
             if (quiet)
                 params += L" /quiet";
@@ -314,8 +342,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         {
             if (!currentlyElevated)
             {
-                wchar_t selfPath[MAX_PATH]{};
-                GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+                const std::wstring selfPath = cr3setup::GetExecutablePath();
+                if (selfPath.empty())
+                {
+                    CoUninitialize();
+                    return 1;
+                }
                 DWORD elevExit = 1;
                 const bool ok = cr3setup::RunShellProcessWait(selfPath, L"--allusers", true, elevExit);
                 CoUninitialize();
@@ -325,8 +357,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         }
     }
 
-    if (!cr3setup::EnsureVCRedistReady(!installAllUsers, quiet))
+    if (!cr3setup::EnsureVCRedistReady(!currentlyElevated, quiet))
     {
+        if (quiet)
+            ReportQuietError(L"Required Microsoft Visual C++ Redistributable could not be installed.");
         CoUninitialize();
         return 1;
     }
@@ -335,17 +369,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     const int dirRes = cr3setup::EnsureDirRecursive(targetDir);
     if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS)
     {
+        const std::wstring msg = std::wstring(cr3setup::L(
+            L"Could not create installation directory:\n",
+            L"Installationsordner konnte nicht erstellt werden:\n")) +
+            targetDir + L"\n\n" + cr3setup::FormatWin32Error(static_cast<DWORD>(dirRes));
         if (!quiet)
-        {
-            const std::wstring msg = std::wstring(cr3setup::L(
-                L"Could not create installation directory:\n",
-                L"Installationsordner konnte nicht erstellt werden:\n")) +
-                targetDir + L"\n\n" + cr3setup::FormatWin32Error(static_cast<DWORD>(dirRes));
             MessageBoxW(nullptr, msg.c_str(), cr3setup::kAppTitle, MB_OK | MB_ICONERROR);
-        }
+        else
+            ReportQuietError(msg);
         CoUninitialize();
         return 1;
     }
+
+    cr3setup::CleanInstallDirectoryLockSafe(targetDir, cr3setup::GetExecutablePath());
 
     uint64_t writtenBytes = 0;
     std::wstring extractErr;
@@ -363,10 +399,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 1;
     }
 
-    const bool done = cr3setup::FinalizeCodecInstall(targetDir, installAllUsers, quiet, writtenBytes);
+    std::wstring finalizeErr;
+    const bool done = cr3setup::FinalizeCodecInstall(targetDir, installAllUsers, quiet, writtenBytes, &finalizeErr);
     if (!done && quiet)
     {
-        ReportQuietError(L"FinalizeCodecInstall returned false.");
+        ReportQuietError(finalizeErr.empty() ? L"FinalizeCodecInstall returned false." : finalizeErr);
     }
     CoUninitialize();
     return done ? 0 : 1;

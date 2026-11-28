@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CR3WICCodec VERSION 1.5.1 LANGUAGES CXX RC)
+project(CR3WICCodec VERSION 1.6.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "CR3WICCodec is a Windows Imaging Component (WIC) COM DLL and only supports Windows.")
@@ -70,6 +70,7 @@ add_library(CR3WICCodec SHARED
     src/DllMain.cpp
     src/ClassFactory.cpp
     src/ClassFactory.h
+    src/ComUtil.h
     src/WicIStreamDatastream.cpp
     src/WicIStreamDatastream.h
     src/LibRawProcessor.cpp

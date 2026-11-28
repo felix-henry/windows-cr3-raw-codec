@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
     Updates Canon CR3 WIC RAW Codec in-place (from GitHub Releases or a local package folder).
+    Automatically detects system-wide (Program Files / HKLM) or per-user (%LocalAppData% / HKCU) installs.
 .PARAMETER SourceDir
     Optional local directory containing the new CR3WICCodec.dll and libraw.dll.
 .PARAMETER FromGitHub
@@ -19,7 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $IsGerman = ([System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'de')
 function T([string]$En, [string]$De) { if ($IsGerman) { $De } else { $En } }
@@ -27,7 +28,32 @@ function T([string]$En, [string]$De) { if ($IsGerman) { $De } else { $En } }
 $RepoApiUrl = "https://api.github.com/repos/felix-henry/windows-cr3-raw-codec/releases/latest"
 $ClsidCodec = "{D7E4A3B1-5C8F-4A9E-9B2D-6F1A8E3C4D50}"
 $WicDecodersCategory = "{7ED96837-96F0-4812-B211-F13C24117ED3}"
-$TargetDir = Join-Path $env:ProgramFiles "CR3WICCodec"
+
+$SystemDir = Join-Path $env:ProgramFiles "CR3WICCodec"
+$UserDir = Join-Path $env:LOCALAPPDATA "Programs\CR3WICCodec"
+$HkcuClsid = "HKCU:\SOFTWARE\Classes\CLSID\$ClsidCodec"
+$HklmClsid = "HKLM:\SOFTWARE\Classes\CLSID\$ClsidCodec"
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# Detect active scope (HKCU overrides HKLM in COM HKCR; fall back to HKLM or Program Files)
+$TargetScope = "Machine"
+$TargetDir = $SystemDir
+if ((Test-Path "$HkcuClsid\InprocServer32") -or ((Test-Path (Join-Path $UserDir "CR3WICCodec.dll")) -and -not (Test-Path (Join-Path $SystemDir "CR3WICCodec.dll")))) {
+    $TargetScope = "User"
+    $TargetDir = $UserDir
+    $regDll = (Get-ItemProperty -Path "$HkcuClsid\InprocServer32" -ErrorAction SilentlyContinue)."(default)"
+    if ($regDll -and (Test-Path (Split-Path -Parent $regDll))) {
+        $TargetDir = Split-Path -Parent $regDll
+    }
+} elseif (Test-Path "$HklmClsid\InprocServer32") {
+    $regDll = (Get-ItemProperty -Path "$HklmClsid\InprocServer32" -ErrorAction SilentlyContinue)."(default)"
+    if ($regDll -and (Test-Path (Split-Path -Parent $regDll))) {
+        $TargetDir = Split-Path -Parent $regDll
+    }
+}
 
 function Get-InstalledCodecVersion {
     $dll = Join-Path $TargetDir "CR3WICCodec.dll"
@@ -42,7 +68,7 @@ function Get-InstalledCodecVersion {
 }
 
 function Normalize-Version([string]$tag) {
-    $clean = $tag.Trim().TrimStart('v', 'V')
+    $clean = ($tag.Trim().TrimStart('v', 'V') -split '-')[0]
     $parts = $clean.Split('.')
     while ($parts.Count -lt 4) { $parts += "0" }
     return [version](($parts[0..3]) -join '.')
@@ -77,7 +103,39 @@ function Copy-FileSafe([string]$Src, [string]$Dst) {
     }
 }
 
+function Clear-InstallDirectorySafe([string]$Dir) {
+    if (-not (Test-Path $Dir)) { return }
+    Get-ChildItem -Path $Dir -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.PSIsContainer } |
+        ForEach-Object {
+            try {
+                if ($_.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                    $_.Attributes = ($_.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly))
+                }
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+            } catch {
+                if ($_.Name -like "*.old.*") {
+                    Schedule-DeleteOnReboot $_.FullName
+                } else {
+                    $oldPath = "$($_.FullName).old.$([DateTime]::UtcNow.Ticks)"
+                    try {
+                        Move-Item -LiteralPath $_.FullName -Destination $oldPath -Force -ErrorAction Stop
+                        Schedule-DeleteOnReboot $oldPath
+                    } catch {
+                        Schedule-DeleteOnReboot $_.FullName
+                    }
+                }
+            }
+        }
+    Get-ChildItem -Path $Dir -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSIsContainer } |
+        Sort-Object { $_.FullName.Length } -Descending |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+
 $installedVer = Get-InstalledCodecVersion
+Write-Host (T "Install scope     : " "Installations-Typ    : ") -NoNewline -ForegroundColor Cyan
+Write-Host "$TargetScope ($TargetDir)"
 Write-Host (T "Installed version : " "Installierte Version : ") -NoNewline -ForegroundColor Cyan
 Write-Host ($(if ($installedVer) { $installedVer.ToString() } else { T "Not installed" "Nicht installiert" }))
 
@@ -104,7 +162,7 @@ try {
     if ($CheckOnly -or $FromGitHub -or -not $localCandidate) {
         Write-Host (T "Checking latest release on GitHub..." "Pruefe neuestes Release auf GitHub...") -ForegroundColor Cyan
         $headers = @{ "User-Agent" = "CR3WICCodec-Updater" }
-        $release = Invoke-RestMethod -Uri $RepoApiUrl -Headers $headers -UseBasicParsing
+        $release = Invoke-RestMethod -Uri $RepoApiUrl -Headers $headers -TimeoutSec 30 -UseBasicParsing
         $remoteVer = Normalize-Version $release.tag_name
         Write-Host (T "Latest GitHub tag : " "Neuestes GitHub-Tag  : ") -NoNewline -ForegroundColor Cyan
         Write-Host "$($release.tag_name) ($remoteVer)"
@@ -147,12 +205,12 @@ try {
         New-Item -ItemType Directory -Force $tempExtractDir | Out-Null
 
         Write-Host (T "Downloading $($zipAsset.name)..." "Lade $($zipAsset.name) herunter...") -ForegroundColor Cyan
-        Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipFile -UseBasicParsing
+        Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipFile -TimeoutSec 60 -UseBasicParsing
 
         $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
         if ($sumsAsset) {
             $sumsFile = Join-Path $tempRoot "SHA256SUMS.txt"
-            Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sumsFile -UseBasicParsing
+            Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sumsFile -TimeoutSec 30 -UseBasicParsing
             $expectedLine = Get-Content -Path $sumsFile | Where-Object { $_ -match ("^([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($zipAsset.name) + "$") } | Select-Object -First 1
             if ($expectedLine -and ($expectedLine -match "^([0-9a-fA-F]{64})\s+")) {
                 $expectedHash = $Matches[1].ToLowerInvariant()
@@ -165,7 +223,16 @@ try {
             }
         }
 
-        Expand-Archive -Path $zipFile -DestinationPath $tempExtractDir -Force
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                Expand-Archive -Path $zipFile -DestinationPath $tempExtractDir -Force
+                break
+            } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Milliseconds 600
+                Remove-Item -Path "$tempExtractDir\*" -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         $localCandidate = $tempExtractDir
     } else {
         Write-Host (T "Using local package : $localCandidate" "Verwende lokales Paket : $localCandidate") -ForegroundColor Gray
@@ -177,20 +244,15 @@ try {
         }
     }
 
-    # Elevation check before modifying Program Files / HKLM
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Write-Error (T "Administrator privileges are required to install the update. Please run PowerShell as Administrator." "Fuer das Update sind Administratorrechte erforderlich. Bitte PowerShell als Administrator ausfuehren.")
+    if ($TargetScope -eq "Machine" -and -not $isAdmin) {
+        Write-Error (T "Administrator privileges are required to update a system-wide installation. Please run PowerShell as Administrator." "Fuer das Update einer systemweiten Installation sind Administratorrechte erforderlich. Bitte PowerShell als Administrator ausfuehren.")
         exit 1
     }
 
     New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
-    # Clean up any unlocked *.old.* leftovers from previous updates
-    Get-ChildItem -Path $TargetDir -Filter "*.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
-    }
+    # Clean up previous version files (including legacy unins000.* or *.old.*) lock-safely
+    Clear-InstallDirectorySafe $TargetDir
 
     Write-Host (T "Updating files in $TargetDir..." "Aktualisiere Dateien in $TargetDir...") -ForegroundColor Cyan
     foreach ($req in @("CR3WICCodec.dll", "libraw.dll")) {
@@ -213,23 +275,40 @@ try {
     if (Test-Path $srcScriptsDir) {
         $dstScriptsDir = Join-Path $TargetDir "scripts"
         New-Item -ItemType Directory -Force $dstScriptsDir | Out-Null
-        Copy-Item -Path "$srcScriptsDir\*" -Destination $dstScriptsDir -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $srcScriptsDir -File | ForEach-Object {
+            Copy-FileSafe $_.FullName (Join-Path $dstScriptsDir $_.Name)
+        }
     }
 
-    & "$env:SystemRoot\System32\icacls.exe" "$TargetDir" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /Q | Out-Null
-
     $targetDll = Join-Path $TargetDir "CR3WICCodec.dll"
-    $regProc = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList "/s `"$targetDll`"" -Wait -PassThru
+    if ($TargetScope -eq "Machine") {
+        & "$env:SystemRoot\System32\icacls.exe" "$TargetDir" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /Q | Out-Null
+        $regArgs = "/s `"$targetDll`""
+        $regHive = "HKLM:"
+    } else {
+        $regArgs = "/s /n /i:user `"$targetDll`""
+        $regHive = "HKCU:"
+    }
+
+    $regProc = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList $regArgs -Wait -PassThru
     if ($regProc.ExitCode -ne 0) {
         Write-Error "$(T 'regsvr32 failed with exit code' 'regsvr32 ist fehlgeschlagen mit Exit-Code') $($regProc.ExitCode)."
         exit $regProc.ExitCode
     }
 
-    $hklmClsid = "HKLM:\SOFTWARE\Classes\CLSID\$ClsidCodec"
-    $wicInstance = "HKLM:\SOFTWARE\Classes\CLSID\$WicDecodersCategory\Instance\$ClsidCodec"
-    if (-not (Test-Path "$hklmClsid\Patterns\0") -or -not (Test-Path $wicInstance)) {
+    $clsidReg = "$regHive\SOFTWARE\Classes\CLSID\$ClsidCodec"
+    $wicInstance = "$regHive\SOFTWARE\Classes\CLSID\$WicDecodersCategory\Instance\$ClsidCodec"
+    if (-not (Test-Path "$clsidReg\Patterns\0") -or -not (Test-Path $wicInstance)) {
         Write-Error (T "WIC registry verification failed after update." "WIC-Registry-Pruefung nach dem Update fehlgeschlagen.")
         exit 1
+    }
+
+    $uninstKey = "$regHive\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\CR3WICCodec"
+    if (Test-Path $uninstKey) {
+        $newVerObj = Get-InstalledCodecVersion
+        if ($newVerObj) {
+            Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value $newVerObj.ToString() -ErrorAction SilentlyContinue
+        }
     }
 
     $updatedVer = Get-InstalledCodecVersion

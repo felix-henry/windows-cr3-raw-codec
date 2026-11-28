@@ -243,47 +243,20 @@ void PrintColorStats(IWICBitmapSource* source)
         100.0 * clippedG / totalPixels,
         100.0 * clippedB / totalPixels);
 }
-} // namespace
-
-int wmain(int argc, wchar_t** argv)
+struct DecoderRunOptions
 {
-    if (argc < 2)
-    {
-        std::fwprintf(stderr, L"Usage: test_decoder.exe <input.cr3> [output.png|.jpg] [--thumb] [--meta] [--preview] [--transform] [--dll <CR3WICCodec.dll>]\n");
-        return 1;
-    }
-
-    const std::wstring inputPath = argv[1];
+    std::wstring inputPath;
     std::wstring outputPath;
     std::wstring directDllPath;
     bool testThumb = false;
     bool testMeta = false;
     bool testPreview = false;
     bool testTransform = false;
+    bool verify16Bit = false;
+};
 
-    for (int i = 2; i < argc; ++i)
-    {
-        if (std::wcscmp(argv[i], L"--thumb") == 0)
-            testThumb = true;
-        else if (std::wcscmp(argv[i], L"--meta") == 0)
-            testMeta = true;
-        else if (std::wcscmp(argv[i], L"--preview") == 0)
-            testPreview = true;
-        else if (std::wcscmp(argv[i], L"--transform") == 0)
-            testTransform = true;
-        else if (std::wcscmp(argv[i], L"--dll") == 0 && i + 1 < argc)
-            directDllPath = argv[++i];
-        else if (outputPath.empty())
-            outputPath = argv[i];
-    }
-
-    if (outputPath.empty())
-    {
-        std::filesystem::path p(inputPath);
-        p.replace_extension(L".png");
-        outputPath = p.wstring();
-    }
-
+int RunDecoderChecks(const DecoderRunOptions& opts)
+{
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr))
     {
@@ -305,12 +278,12 @@ int wmain(int argc, wchar_t** argv)
         else
         {
             ComPtr<IWICBitmapDecoder> decoder;
-            if (!directDllPath.empty())
+            if (!opts.directDllPath.empty())
             {
-                loadedCodecDll = LoadLibraryW(directDllPath.c_str());
+                loadedCodecDll = LoadLibraryW(opts.directDllPath.c_str());
                 if (!loadedCodecDll)
                 {
-                    std::fwprintf(stderr, L"LoadLibraryW failed for %s (err=%lu)\n", directDllPath.c_str(), GetLastError());
+                    std::fwprintf(stderr, L"LoadLibraryW failed for %s (err=%lu)\n", opts.directDllPath.c_str(), GetLastError());
                     exitCode = 1;
                 }
                 else
@@ -322,7 +295,7 @@ int wmain(int argc, wchar_t** argv)
                     if (!fn || FAILED(hr = fn(CLSID_CR3WICDecoder, IID_PPV_ARGS(cf.Put()))) ||
                         FAILED(hr = cf->CreateInstance(nullptr, IID_PPV_ARGS(decoder.Put()))) ||
                         FAILED(hr = factory->CreateStream(inStream.Put())) ||
-                        FAILED(hr = inStream->InitializeFromFilename(inputPath.c_str(), GENERIC_READ)))
+                        FAILED(hr = inStream->InitializeFromFilename(opts.inputPath.c_str(), GENERIC_READ)))
                     {
                         std::fwprintf(stderr, L"Direct DLL setup failed: 0x%08X\n", hr);
                         exitCode = 1;
@@ -345,7 +318,7 @@ int wmain(int argc, wchar_t** argv)
             else
             {
                 hr = factory->CreateDecoderFromFilename(
-                    inputPath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.Put());
+                    opts.inputPath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.Put());
                 if (FAILED(hr))
                 {
                     std::fwprintf(stderr, L"CreateDecoderFromFilename failed: 0x%08X\n", hr);
@@ -357,7 +330,7 @@ int wmain(int argc, wchar_t** argv)
             if (exitCode == 0 && decoder)
             {
                 ComPtr<IWICBitmapDecoderInfo> decoderInfo;
-                if (directDllPath.empty() && SUCCEEDED(decoder->GetDecoderInfo(decoderInfo.Put())))
+                if (opts.directDllPath.empty() && SUCCEEDED(decoder->GetDecoderInfo(decoderInfo.Put())))
                 {
                     CLSID clsid{};
                     decoderInfo->GetCLSID(&clsid);
@@ -376,6 +349,20 @@ int wmain(int argc, wchar_t** argv)
                         (clsid == CLSID_CR3WICDecoder) ? L"CR3WICCodec MATCH" : L"WARNING: different decoder!");
                 }
 
+                UINT frameCount = 0;
+                if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount != 1)
+                {
+                    std::fwprintf(stderr, L"GetFrameCount unexpected result: %u\n", frameCount);
+                    exitCode = 1;
+                }
+
+                UINT colorCtxCount = 0;
+                if (FAILED(decoder->GetColorContexts(0, nullptr, &colorCtxCount)) || colorCtxCount != 1)
+                {
+                    std::fwprintf(stderr, L"Decoder GetColorContexts unexpected count: %u\n", colorCtxCount);
+                    exitCode = 1;
+                }
+
                 ComPtr<IWICBitmapFrameDecode> frame;
                 hr = decoder->GetFrame(0, frame.Put());
                 if (FAILED(hr))
@@ -389,10 +376,33 @@ int wmain(int argc, wchar_t** argv)
                     frame->GetSize(&w, &h);
                     std::wprintf(L"Full RAW Dimensions  : %u x %u\n", w, h);
 
-                    if (testMeta)
-                        PrintMetadataSummary(frame.Get());
+                    if (opts.verify16Bit)
+                    {
+                        WICPixelFormatGUID pf{};
+                        if (FAILED(frame->GetPixelFormat(&pf)) || pf != GUID_WICPixelFormat48bppBGR)
+                        {
+                            std::fwprintf(stderr, L"Expected GUID_WICPixelFormat48bppBGR when --verify-16bit is set\n");
+                            exitCode = 1;
+                        }
+                        else
+                        {
+                            std::wprintf(L"Pixel Format Check   : 48bppBGR (OK)\n");
+                        }
+                    }
 
-                    if (testPreview)
+                    if (opts.testMeta)
+                    {
+                        PrintMetadataSummary(frame.Get());
+                        ComPtr<IWICMetadataBlockReader> blk;
+                        UINT blkCount = 0;
+                        if (FAILED(frame->QueryInterface(IID_PPV_ARGS(blk.Put()))) || FAILED(blk->GetCount(&blkCount)) || blkCount == 0)
+                        {
+                            std::fwprintf(stderr, L"IWICMetadataBlockReader check failed\n");
+                            exitCode = 1;
+                        }
+                    }
+
+                    if (opts.testPreview)
                     {
                         ComPtr<IWICBitmapSource> preview;
                         hr = decoder->GetPreview(preview.Put());
@@ -409,7 +419,7 @@ int wmain(int argc, wchar_t** argv)
                         }
                     }
 
-                    if (testTransform)
+                    if (opts.testTransform)
                     {
                         ComPtr<IWICBitmapSourceTransform> transform;
                         hr = frame->QueryInterface(IID_PPV_ARGS(transform.Put()));
@@ -459,7 +469,7 @@ int wmain(int argc, wchar_t** argv)
                         }
                     }
 
-                    if (testThumb)
+                    if (opts.testThumb)
                     {
                         ComPtr<IWICBitmapSource> thumb;
                         hr = frame->GetThumbnail(thumb.Put());
@@ -469,7 +479,7 @@ int wmain(int argc, wchar_t** argv)
                             thumb->GetSize(&tw, &th);
                             std::wprintf(L"Half-Size RAW Thumb  : %u x %u\n", tw, th);
 
-                            std::filesystem::path tp(outputPath);
+                            std::filesystem::path tp(opts.outputPath);
                             std::wstring thumbOut = (tp.parent_path() / (tp.stem().wstring() + L"_thumb.png")).wstring();
                             hr = SaveSourceAsImage(factory.Get(), thumb.Get(), thumbOut.c_str());
                             if (SUCCEEDED(hr))
@@ -484,7 +494,7 @@ int wmain(int argc, wchar_t** argv)
                     }
 
                     const ULONGLONG t0 = GetTickCount64();
-                    hr = SaveSourceAsImage(factory.Get(), frame.Get(), outputPath.c_str());
+                    hr = SaveSourceAsImage(factory.Get(), frame.Get(), opts.outputPath.c_str());
                     const ULONGLONG elapsedMs = GetTickCount64() - t0;
                     if (FAILED(hr))
                     {
@@ -493,7 +503,7 @@ int wmain(int argc, wchar_t** argv)
                     }
                     else
                     {
-                        std::wprintf(L"Decoded & saved image: %s (%llu ms)\n", outputPath.c_str(), elapsedMs);
+                        std::wprintf(L"Decoded & saved image: %s (%llu ms)\n", opts.outputPath.c_str(), elapsedMs);
                         PrintColorStats(frame.Get());
                     }
                 }
@@ -506,4 +516,272 @@ int wmain(int argc, wchar_t** argv)
 
     CoUninitialize();
     return exitCode;
+}
+
+DWORD WINAPI LowStackThreadProc(LPVOID param)
+{
+    return static_cast<DWORD>(RunDecoderChecks(*static_cast<const DecoderRunOptions*>(param)));
+}
+
+int RunContractAndCorruptStreamChecks(const DecoderRunOptions& opts)
+{
+    if (opts.directDllPath.empty())
+        return 0;
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr))
+        return 1;
+
+    int exitCode = 0;
+    HMODULE dll = LoadLibraryW(opts.directDllPath.c_str());
+    if (!dll)
+    {
+        CoUninitialize();
+        return 1;
+    }
+
+    {
+        using DllGetClassObjectFn = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+        auto fn = reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(dll, "DllGetClassObject"));
+        ComPtr<IClassFactory> cf;
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (!fn || FAILED(fn(CLSID_CR3WICDecoder, IID_PPV_ARGS(cf.Put()))) ||
+            FAILED(cf->CreateInstance(nullptr, IID_PPV_ARGS(decoder.Put()))))
+        {
+            exitCode = 1;
+        }
+        else
+        {
+            // 1. Uninitialized decoder must return WINCODEC_ERR_NOTINITIALIZED across methods
+            UINT cnt = 99;
+            UINT ctx = 99;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            ComPtr<IWICBitmapSource> preview;
+            ComPtr<IWICMetadataQueryReader> qr;
+            if (decoder->GetFrameCount(&cnt) != WINCODEC_ERR_NOTINITIALIZED ||
+                decoder->GetColorContexts(0, nullptr, &ctx) != WINCODEC_ERR_NOTINITIALIZED ||
+                decoder->GetFrame(0, frame.Put()) != WINCODEC_ERR_NOTINITIALIZED ||
+                decoder->GetPreview(preview.Put()) != WINCODEC_ERR_NOTINITIALIZED ||
+                decoder->GetMetadataQueryReader(qr.Put()) != WINCODEC_ERR_NOTINITIALIZED)
+            {
+                std::fwprintf(stderr, L"Contract check failed: uninitialized state did not return WINCODEC_ERR_NOTINITIALIZED\n");
+                exitCode = 1;
+            }
+
+            // 2. Non-CR3 and truncated CR3 streams must fail cleanly without crashing
+            ComPtr<IWICImagingFactory> factory;
+            ComPtr<IWICStream> badStream;
+            BYTE junk[32] = {0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'm', 'p', '4', '2'};
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()))) &&
+                SUCCEEDED(factory->CreateStream(badStream.Put())) &&
+                SUCCEEDED(badStream->InitializeFromMemory(junk, sizeof(junk))))
+            {
+                DWORD caps = 0;
+                if (SUCCEEDED(decoder->QueryCapability(badStream.Get(), &caps)) ||
+                    SUCCEEDED(decoder->Initialize(badStream.Get(), WICDecodeMetadataCacheOnDemand)))
+                {
+                    std::fwprintf(stderr, L"Contract check failed: invalid stream unexpectedly succeeded\n");
+                    exitCode = 1;
+                }
+            }
+
+            // Truncated real CR3 prefix (first 1024 bytes only)
+            FILE* fp = nullptr;
+            if (factory && _wfopen_s(&fp, opts.inputPath.c_str(), L"rb") == 0 && fp)
+            {
+                std::vector<BYTE> head(1024);
+                const size_t nRead = std::fread(head.data(), 1, head.size(), fp);
+                std::fclose(fp);
+                ComPtr<IWICStream> truncStream;
+                if (nRead > 0 &&
+                    SUCCEEDED(factory->CreateStream(truncStream.Put())) &&
+                    SUCCEEDED(truncStream->InitializeFromMemory(head.data(), static_cast<DWORD>(nRead))))
+                {
+                    if (SUCCEEDED(decoder->Initialize(truncStream.Get(), WICDecodeMetadataCacheOnDemand)))
+                    {
+                        std::fwprintf(stderr, L"Contract check failed: truncated stream unexpectedly succeeded\n");
+                        exitCode = 1;
+                    }
+                }
+            }
+
+            // 3. Re-initializing + CopyPixels/Transform boundary checks + GetColorContexts on frame
+            ComPtr<IWICStream> goodStream;
+            if (factory && SUCCEEDED(factory->CreateStream(goodStream.Put())) &&
+                SUCCEEDED(goodStream->InitializeFromFilename(opts.inputPath.c_str(), GENERIC_READ)))
+            {
+                ComPtr<IWICBitmapFrameDecode> goodFrame;
+                ComPtr<IWICBitmapSourceTransform> tx;
+                if (FAILED(decoder->Initialize(goodStream.Get(), WICDecodeMetadataCacheOnDemand)) ||
+                    FAILED(decoder->Initialize(goodStream.Get(), WICDecodeMetadataCacheOnDemand)) ||
+                    FAILED(decoder->GetFrameCount(&cnt)) || cnt != 1 ||
+                    FAILED(decoder->GetFrame(0, goodFrame.Put())) ||
+                    FAILED(goodFrame->GetColorContexts(0, nullptr, &ctx)) || ctx != 1 ||
+                    FAILED(goodFrame->QueryInterface(IID_PPV_ARGS(tx.Put()))))
+                {
+                    std::fwprintf(stderr, L"Contract check failed: re-initialize or frame contracts failed\n");
+                    exitCode = 1;
+                }
+                else
+                {
+                    BYTE tiny[4]{};
+                    WICRect badRect{-1, 0, 10, 10};
+                    WICPixelFormatGUID bgrFmt = GUID_WICPixelFormat24bppBGR;
+                    const HRESULT invTransformHr = tx->CopyPixels(
+                        nullptr, 100, 100, &bgrFmt, static_cast<WICBitmapTransformOptions>(0x100), 300, sizeof(tiny), tiny);
+                    const HRESULT badRectHr = goodFrame->CopyPixels(&badRect, 30, sizeof(tiny), tiny);
+                    if (invTransformHr != WINCODEC_ERR_UNSUPPORTEDOPERATION || SUCCEEDED(badRectHr))
+                    {
+                        std::fwprintf(stderr, L"Contract check failed: boundary checks returned 0x%08X / 0x%08X\n", invTransformHr, badRectHr);
+                        exitCode = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Parallel low-stack Explorer/RTWorkQ stress test (4 concurrent 256 KB stack threads)
+    if (exitCode == 0)
+    {
+        using DllGetClassObjectFn = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+        auto getClassObj = reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(dll, "DllGetClassObject"));
+        struct StressWorkerCtx
+        {
+            const wchar_t* inputPath;
+            DllGetClassObjectFn getClassObj;
+            int status;
+        };
+        auto workerProc = [](LPVOID raw) -> DWORD {
+            auto* c = static_cast<StressWorkerCtx*>(raw);
+            c->status = 1;
+            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+                return 1;
+            {
+                ComPtr<IWICImagingFactory> factory;
+                ComPtr<IWICStream> stream;
+                ComPtr<IClassFactory> cf;
+                ComPtr<IWICBitmapDecoder> dec;
+                ComPtr<IWICBitmapFrameDecode> frm;
+                ComPtr<IWICMetadataQueryReader> qr;
+                ComPtr<IWICBitmapSource> thumb;
+                UINT pw = 0, ph = 0;
+                if (c->getClassObj &&
+                    SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.Put()))) &&
+                    SUCCEEDED(factory->CreateStream(stream.Put())) &&
+                    SUCCEEDED(stream->InitializeFromFilename(c->inputPath, GENERIC_READ)) &&
+                    SUCCEEDED(c->getClassObj(CLSID_CR3WICDecoder, IID_PPV_ARGS(cf.Put()))) &&
+                    SUCCEEDED(cf->CreateInstance(nullptr, IID_PPV_ARGS(dec.Put()))) &&
+                    SUCCEEDED(dec->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) &&
+                    SUCCEEDED(dec->GetFrame(0, frm.Put())) &&
+                    SUCCEEDED(frm->GetMetadataQueryReader(qr.Put())) &&
+                    SUCCEEDED(frm->GetThumbnail(thumb.Put())) &&
+                    SUCCEEDED(thumb->GetSize(&pw, &ph)) && pw > 0 && ph > 0)
+                {
+                    c->status = 0;
+                }
+            }
+            CoUninitialize();
+            return static_cast<DWORD>(c->status);
+        };
+
+        StressWorkerCtx ctxs[4]{
+            {opts.inputPath.c_str(), getClassObj, 1},
+            {opts.inputPath.c_str(), getClassObj, 1},
+            {opts.inputPath.c_str(), getClassObj, 1},
+            {opts.inputPath.c_str(), getClassObj, 1},
+        };
+        HANDLE threads[4]{};
+        for (int i = 0; i < 4; ++i)
+        {
+            threads[i] = CreateThread(nullptr, 256u * 1024u, workerProc, &ctxs[i], STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        }
+        WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+        for (int i = 0; i < 4; ++i)
+        {
+            DWORD ec = 1;
+            if (threads[i])
+            {
+                GetExitCodeThread(threads[i], &ec);
+                CloseHandle(threads[i]);
+            }
+            if (ec != 0 || ctxs[i].status != 0)
+                exitCode = 1;
+        }
+        if (exitCode == 0)
+            std::wprintf(L"Concurrent 4x256KB low-stack worker stress check: OK\n");
+    }
+
+    FreeLibrary(dll);
+    CoUninitialize();
+    if (exitCode == 0)
+        std::wprintf(L"Contract & corrupt-stream checks: OK\n");
+    return exitCode;
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc < 2)
+    {
+        std::fwprintf(stderr, L"Usage: test_decoder.exe <input.cr3> [output.png|.jpg] [--thumb] [--meta] [--preview] [--transform] [--low-stack] [--verify-16bit] [--dll <CR3WICCodec.dll>]\n");
+        return 1;
+    }
+
+    DecoderRunOptions opts;
+    opts.inputPath = argv[1];
+    bool lowStackTest = false;
+
+    for (int i = 2; i < argc; ++i)
+    {
+        if (std::wcscmp(argv[i], L"--thumb") == 0)
+            opts.testThumb = true;
+        else if (std::wcscmp(argv[i], L"--meta") == 0)
+            opts.testMeta = true;
+        else if (std::wcscmp(argv[i], L"--preview") == 0)
+            opts.testPreview = true;
+        else if (std::wcscmp(argv[i], L"--transform") == 0)
+            opts.testTransform = true;
+        else if (std::wcscmp(argv[i], L"--low-stack") == 0)
+            lowStackTest = true;
+        else if (std::wcscmp(argv[i], L"--verify-16bit") == 0)
+            opts.verify16Bit = true;
+        else if (std::wcscmp(argv[i], L"--dll") == 0 && i + 1 < argc)
+            opts.directDllPath = argv[++i];
+        else if (opts.outputPath.empty())
+            opts.outputPath = argv[i];
+    }
+
+    if (opts.outputPath.empty())
+    {
+        std::filesystem::path p(opts.inputPath);
+        p.replace_extension(L".png");
+        opts.outputPath = p.wstring();
+    }
+
+    if (!lowStackTest)
+        return RunDecoderChecks(opts);
+
+    if (RunContractAndCorruptStreamChecks(opts) != 0)
+        return 1;
+
+    // Windows threadpool / RTWorkQ threads run with tight stack reservations (~256 KB).
+    constexpr SIZE_T kLowStackBytes = 256u * 1024u;
+    std::wprintf(L"Running decoder checks on a 256 KB stack worker thread...\n");
+    HANDLE thread = CreateThread(nullptr, kLowStackBytes, LowStackThreadProc, &opts, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!thread)
+    {
+        std::fwprintf(stderr, L"CreateThread failed: err=%lu\n", GetLastError());
+        return 1;
+    }
+
+    WaitForSingleObject(thread, INFINITE);
+    DWORD threadExit = 1;
+    GetExitCodeThread(thread, &threadExit);
+    CloseHandle(thread);
+    if (threadExit != 0)
+    {
+        std::fwprintf(stderr, L"Low-stack worker thread failed with exit code: 0x%08lX\n", threadExit);
+        return 1;
+    }
+    return 0;
 }

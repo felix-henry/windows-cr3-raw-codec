@@ -86,17 +86,13 @@ inline bool IsVCRedistInstalled()
         return true;
     }
 
-    wchar_t sysDir[MAX_PATH]{};
-    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0)
-    {
-        const std::wstring vcDll = std::wstring(sysDir) + L"\\vcruntime140_1.dll";
-        if (FileExists(vcDll))
-            return true;
-    }
-    return false;
+    const std::wstring sysDir = GetSystemDirectoryPath();
+    return FileExists(sysDir + L"\\vcruntime140.dll") &&
+           FileExists(sysDir + L"\\vcruntime140_1.dll") &&
+           FileExists(sysDir + L"\\msvcp140.dll");
 }
 
-inline bool DownloadAndInstallVCRedist(bool runAsAdmin)
+inline bool DownloadAndInstallVCRedist(bool needElevation)
 {
     wchar_t tempDir[MAX_PATH]{};
     const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
@@ -107,17 +103,25 @@ inline bool DownloadAndInstallVCRedist(bool runAsAdmin)
     DeleteFileW(installerPath.c_str());
 
     const HRESULT dlHr = URLDownloadToFileW(nullptr, kVcDownloadUrl, installerPath.c_str(), 0, nullptr);
-    if (FAILED(dlHr) || !FileExists(installerPath))
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const bool validFile = SUCCEEDED(dlHr) &&
+                           GetFileAttributesExW(installerPath.c_str(), GetFileExInfoStandard, &fad) &&
+                           !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                           ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow) >= 512ULL * 1024ULL;
+    if (!validFile)
+    {
+        DeleteFileW(installerPath.c_str());
         return false;
+    }
 
     DWORD exitCode = 1;
-    const bool launched = RunShellProcessWait(installerPath, L"/install /passive /norestart", runAsAdmin, exitCode);
+    const bool launched = RunShellProcessWait(installerPath, L"/install /passive /norestart", needElevation, exitCode);
     DeleteFileW(installerPath.c_str());
 
     return launched && (exitCode == 0 || exitCode == 3010 || exitCode == 1638) && IsVCRedistInstalled();
 }
 
-inline bool EnsureVCRedistReady(bool runAsAdmin, bool quiet)
+inline bool EnsureVCRedistReady(bool needElevation, bool quiet)
 {
     if (IsVCRedistInstalled())
         return true;
@@ -138,7 +142,7 @@ inline bool EnsureVCRedistReady(bool runAsAdmin, bool quiet)
             return false;
     }
 
-    if (!DownloadAndInstallVCRedist(runAsAdmin))
+    if (!DownloadAndInstallVCRedist(needElevation))
     {
         if (!quiet)
         {
@@ -205,32 +209,62 @@ inline void RegisterUninstallEntry(HKEY regRoot, const std::wstring& targetDir, 
     RegCloseKey(key);
 }
 
-inline bool FinalizeCodecInstall(const std::wstring& targetDir, bool isAdmin, bool quiet, uint64_t totalBytes)
+inline void CleanupShadowingUserRegistration(const std::wstring& sysDir)
 {
+    const std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kClsidCR3WICDecoderStr;
+    const std::wstring instanceKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kWicBitmapDecodersCategoryStr + L"\\Instance\\" + kClsidCR3WICDecoderStr;
+    const std::wstring userDll = ReadRegisteredDllPath(HKEY_CURRENT_USER);
+    if (!userDll.empty() && FileExists(userDll))
+    {
+        const std::wstring unregCmd = L"\"" + sysDir + L"\\regsvr32.exe\" /u /s /n /i:user \"" + userDll + L"\"";
+        DWORD unused = 0;
+        RunProcessSilent(unregCmd, unused);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, instanceKey.c_str());
+    RegDeleteTreeW(HKEY_CURRENT_USER, clsidKey.c_str());
+    UnregisterUninstallEntry(HKEY_CURRENT_USER);
+
+    const std::wstring userDir = GetPerUserInstallDir();
+    if (DirExists(userDir))
+    {
+        CleanInstallDirectoryLockSafe(userDir);
+        RemoveDirectoryW(userDir.c_str());
+    }
+}
+
+inline bool FinalizeCodecInstall(
+    const std::wstring& targetDir,
+    bool isAdmin,
+    bool quiet,
+    uint64_t totalBytes,
+    std::wstring* outError = nullptr)
+{
+    const std::wstring sysDir = GetSystemDirectoryPath();
+
     if (isAdmin)
     {
         GrantAppContainerReadAccess(targetDir);
+        // Remove any prior per-user HKCU COM registration so HKCR resolves to the new machine-wide DLL.
+        CleanupShadowingUserRegistration(sysDir);
     }
 
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, MAX_PATH);
     const std::wstring targetDll = targetDir + L"\\CR3WICCodec.dll";
     const std::wstring regCmd = isAdmin
-        ? (L"\"" + std::wstring(sysDir) + L"\\regsvr32.exe\" /s \"" + targetDll + L"\"")
-        : (L"\"" + std::wstring(sysDir) + L"\\regsvr32.exe\" /s /n /i:user \"" + targetDll + L"\"");
+        ? (L"\"" + sysDir + L"\\regsvr32.exe\" /s \"" + targetDll + L"\"")
+        : (L"\"" + sysDir + L"\\regsvr32.exe\" /s /n /i:user \"" + targetDll + L"\"");
 
     DWORD regExit = 1;
     if (!RunProcessSilent(regCmd, regExit) || regExit != 0)
     {
+        const std::wstring msg =
+            std::wstring(L(
+                L"COM/WIC registration (regsvr32) failed (code ",
+                L"COM/WIC-Registrierung (regsvr32) ist fehlgeschlagen (Code ")) +
+            std::to_wstring(regExit) + L").";
+        if (outError)
+            *outError = msg;
         if (!quiet)
-        {
-            const std::wstring msg =
-                std::wstring(L(
-                    L"COM/WIC registration (regsvr32) failed (code ",
-                    L"COM/WIC-Registrierung (regsvr32) ist fehlgeschlagen (Code ")) +
-                std::to_wstring(regExit) + L").";
             MessageBoxW(nullptr, msg.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
-        }
         return false;
     }
 
@@ -241,16 +275,13 @@ inline bool FinalizeCodecInstall(const std::wstring& targetDir, bool isAdmin, bo
     if (!RegKeyExists(regRoot, clsidBase + L"\\Patterns\\0") ||
         !RegKeyExists(regRoot, instanceKey))
     {
+        const std::wstring msg = L(
+            L"Could not verify the WIC registry entries.",
+            L"Die WIC-Registry-Einträge konnten nicht verifiziert werden.");
+        if (outError)
+            *outError = msg;
         if (!quiet)
-        {
-            MessageBoxW(
-                nullptr,
-                L(
-                    L"Could not verify the WIC registry entries.",
-                    L"Die WIC-Registry-Einträge konnten nicht verifiziert werden."),
-                kAppTitle,
-                MB_OK | MB_ICONERROR);
-        }
+            MessageBoxW(nullptr, msg.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
         return false;
     }
 

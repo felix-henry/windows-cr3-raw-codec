@@ -14,45 +14,72 @@
 namespace
 {
 HMODULE g_moduleHandle = nullptr;
+std::mutex g_librawLoadMutex;
 HMODULE g_vcompHandle = nullptr;
-HMODULE g_librawHandle = nullptr;
-std::once_flag g_librawLoadOnce;
+std::atomic<HMODULE> g_librawHandle{nullptr};
 std::atomic<LONG> g_moduleRefCount{0};
+
+std::wstring GetCurrentModuleDir()
+{
+    if (!g_moduleHandle)
+        return {};
+
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;)
+    {
+        const DWORD len = GetModuleFileNameW(g_moduleHandle, path.data(), static_cast<DWORD>(path.size()));
+        if (len == 0)
+            return {};
+        if (len < path.size() - 1)
+        {
+            path.resize(len);
+            break;
+        }
+        if (path.size() >= 32768)
+            return {};
+        path.resize(path.size() * 2);
+    }
+
+    const size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? std::wstring{} : path.substr(0, slash + 1);
+}
 } // namespace
 
 bool EnsureLibRawLoaded()
 {
-    std::call_once(g_librawLoadOnce, []() {
-        if (!g_moduleHandle)
-            return;
+    if (g_librawHandle.load(std::memory_order_acquire) != nullptr)
+        return true;
 
-        std::wstring path(MAX_PATH, L'\0');
-        DWORD len = GetModuleFileNameW(g_moduleHandle, path.data(), static_cast<DWORD>(path.size()));
-        while (len >= path.size() - 1)
-        {
-            path.resize(path.size() * 2);
-            len = GetModuleFileNameW(g_moduleHandle, path.data(), static_cast<DWORD>(path.size()));
-        }
-        if (len == 0)
-            return;
+    std::lock_guard<std::mutex> lock(g_librawLoadMutex);
+    if (g_librawHandle.load(std::memory_order_relaxed) != nullptr)
+        return true;
 
-        path.resize(len);
-        const size_t slash = path.find_last_of(L"\\/");
-        if (slash == std::wstring::npos)
-            return;
-
-        const std::wstring dir = path.substr(0, slash + 1);
-
+    const std::wstring dir = GetCurrentModuleDir();
+    if (!dir.empty())
+    {
         // Preload sibling OpenMP runtime (if bundled) before loading libraw.dll
-        const std::wstring vcompPath = dir + L"vcomp140.dll";
-        g_vcompHandle = LoadLibraryExW(vcompPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!g_vcompHandle)
+        {
+            const std::wstring vcompPath = dir + L"vcomp140.dll";
+            g_vcompHandle = LoadLibraryExW(vcompPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
 
         const std::wstring librawPath = dir + L"libraw.dll";
-        g_librawHandle = LoadLibraryExW(librawPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!g_librawHandle)
-            g_librawHandle = LoadLibraryW(L"libraw.dll");
-    });
-    return g_librawHandle != nullptr;
+        HMODULE mod = LoadLibraryExW(librawPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (mod)
+        {
+            g_librawHandle.store(mod, std::memory_order_release);
+            return true;
+        }
+    }
+
+    HMODULE fallback = LoadLibraryW(L"libraw.dll");
+    if (fallback)
+    {
+        g_librawHandle.store(fallback, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 void ModuleAddRef()
@@ -115,7 +142,16 @@ STDAPI DllUnregisterServer()
 
 STDAPI DllInstall(BOOL bInstall, PCWSTR pszCmdLine)
 {
-    const bool perUser = (pszCmdLine != nullptr && _wcsicmp(pszCmdLine, L"user") == 0);
+    bool perUser = false;
+    if (pszCmdLine)
+    {
+        std::wstring cmd(pszCmdLine);
+        while (!cmd.empty() && (cmd.front() == L' ' || cmd.front() == L'\t' || cmd.front() == L'"'))
+            cmd.erase(cmd.begin());
+        while (!cmd.empty() && (cmd.back() == L' ' || cmd.back() == L'\t' || cmd.back() == L'"'))
+            cmd.pop_back();
+        perUser = (_wcsicmp(cmd.c_str(), L"user") == 0);
+    }
     const HKEY root = perUser ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
     return bInstall ? RegisterCR3Codec(g_moduleHandle, root) : UnregisterCR3Codec(root);
 }

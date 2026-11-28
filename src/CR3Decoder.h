@@ -169,6 +169,9 @@ public:
     HRESULT STDMETHODCALLTYPE GetFrame(UINT index, IWICBitmapFrameDecode** ppIBitmapFrame) override;
 
 private:
+    std::shared_ptr<CR3DecoderState> acquireState() const;
+
     std::atomic<ULONG> refCount_{1};
+    mutable std::mutex decoderMutex_;
     std::shared_ptr<CR3DecoderState> state_;
 };

@@ -12,8 +12,32 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    name: Checks
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run PowerShell AST & RELEASES.md checks
+        shell: pwsh
+        run: |
+          foreach ($dir in @("scripts", "tests")) {
+            Get-ChildItem -Path $dir -Filter "*.ps1" | ForEach-Object {
+              $tokens = $null; $errs = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+              if ($errs -and $errs.Count -gt 0) {
+                throw "Syntax error in $($_.Name): $($errs[0].Message)"
+              }
+              Write-Host "OK: $($_.FullName)"
+            }
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_releases.ps1
+
   build:
     name: Build (${{ matrix.arch }})
+    needs: checks
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -39,20 +63,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Arch ${{ matrix.arch }} -Package
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run WIC decoder smoke test on CC0 CR3 sample (${{ matrix.arch }})
-        shell: pwsh
-        run: |
-          $sample = ".\docs\images\canon-eos-r6-mark-iii-sample.CR3"
-          $outPng = ".\build\ci_smoke.png"
-          & .\build\bin\test_decoder.exe $sample $outPng --thumb --meta --preview --transform --dll ".\build\bin\CR3WICCodec.dll"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $outPng) -or -not (Test-Path ".\build\ci_smoke_thumb.png")) {
-            Write-Error "CI smoke test did not produce expected PNG outputs."
-            exit 1
-          }
-          Remove-Item ".\build\ci_smoke*.png" -Force -ErrorAction SilentlyContinue
-
-      - name: Upload build artifacts (${{ matrix.arch }})
+      - name: Upload release package artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
           name: CR3WICCodec-${{ matrix.arch }}
@@ -61,9 +72,56 @@ jobs:
             dist/*.exe
             dist/SHA256SUMS.txt
 
+      - name: Upload test binaries (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-bin-${{ matrix.arch }}
+          path: |
+            build/bin/CR3WICCodec.dll
+            build/bin/libraw.dll
+            build/bin/vcomp140.dll
+            build/bin/test_decoder.exe
+            build/bin/Install.exe
+            build/bin/Uninstall.exe
+
+  test:
+    name: Test (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release package artifacts (${{ matrix.arch }})
+        uses: actions/download-artifact@v4
+        with:
+          name: CR3WICCodec-${{ matrix.arch }}
+          path: dist
+
+      - name: Download test binaries (${{ matrix.arch }})
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-bin-${{ matrix.arch }}
+          path: build/bin
+
+      - name: Run full verification & E2E install suite (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run_tests.ps1 -Arch ${{ matrix.arch }} -IncludeInstallTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
 

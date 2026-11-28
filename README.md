@@ -1,5 +1,8 @@
 # Canon CR3 Native WIC Codec (Windows 10 / 11)
 
+> [!WARNING]
+> **Please use `v1.6.0` or newer:** Versions `v1.5.1` and earlier can crash Windows Explorer (`0xc00000fd` stack overflow) when opening `.CR3` folders or memory cards. Update to **`v1.6.0+`** before installing.
+
 View Canon `.CR3` RAW photos natively in Windows 10 and 11 with accurate 14-bit colors—fixing the pink tint and missing previews caused by outdated built-in Windows decoders.
 
 - **Works everywhere in Windows:** File Explorer thumbnails, preview pane (`Alt + P`), classic photo viewers, and camera metadata (EXIF, lens, GPS, and star ratings).

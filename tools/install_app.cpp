@@ -59,6 +59,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         return 1;
     }
 
+    if (_wcsicmp(srcDir.c_str(), targetDir.c_str()) != 0)
+    {
+        cr3setup::CleanInstallDirectoryLockSafe(targetDir);
+    }
+    else
+    {
+        cr3setup::CleanupLegacyFilesInPlace(targetDir);
+    }
+
     uint64_t totalBytes = 0;
     const wchar_t* requiredFiles[] = {L"CR3WICCodec.dll", L"libraw.dll"};
     for (const wchar_t* name : requiredFiles)
@@ -118,7 +127,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     }
 
     const std::wstring targetScriptsDir = targetDir + L"\\scripts";
-    CreateDirectoryW(targetScriptsDir.c_str(), nullptr);
+    cr3setup::EnsureDirRecursive(targetScriptsDir);
     const wchar_t* scriptFiles[] = {L"install.ps1", L"uninstall.ps1", L"update.ps1"};
     for (const wchar_t* scriptName : scriptFiles)
     {
@@ -126,7 +135,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         const std::wstring src = cr3setup::FileExists(srcDir + rel) ? (srcDir + rel) : (exeDir + rel);
         if (cr3setup::FileExists(src))
         {
-            CopyFileW(src.c_str(), (targetScriptsDir + L"\\" + scriptName).c_str(), FALSE);
+            DWORD ignoredErr = 0;
+            cr3setup::CopyFileLockSafe(src, targetScriptsDir + L"\\" + scriptName, ignoredErr);
         }
     }
 

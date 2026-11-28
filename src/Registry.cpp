@@ -8,7 +8,7 @@
 
 namespace
 {
-HRESULT SetRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName, const wchar_t* data)
+HRESULT SetRegValue(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD type, const void* data, DWORD size)
 {
     HKEY key = nullptr;
     const LONG res = RegCreateKeyExW(
@@ -16,38 +16,25 @@ HRESULT SetRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName,
     if (res != ERROR_SUCCESS)
         return HRESULT_FROM_WIN32(res);
 
-    const DWORD bytes = static_cast<DWORD>((std::wcslen(data) + 1) * sizeof(wchar_t));
-    const LONG setRes = RegSetValueExW(
-        key, valueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(data), bytes);
+    const LONG setRes = RegSetValueExW(key, valueName, 0, type, static_cast<const BYTE*>(data), size);
     RegCloseKey(key);
     return setRes == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(setRes);
+}
+
+HRESULT SetRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName, const wchar_t* data)
+{
+    const DWORD bytes = static_cast<DWORD>((std::wcslen(data) + 1) * sizeof(wchar_t));
+    return SetRegValue(root, subKey, valueName, REG_SZ, data, bytes);
 }
 
 HRESULT SetRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value)
 {
-    HKEY key = nullptr;
-    const LONG res = RegCreateKeyExW(
-        root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
-    if (res != ERROR_SUCCESS)
-        return HRESULT_FROM_WIN32(res);
-
-    const LONG setRes = RegSetValueExW(
-        key, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
-    RegCloseKey(key);
-    return setRes == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(setRes);
+    return SetRegValue(root, subKey, valueName, REG_DWORD, &value, sizeof(value));
 }
 
 HRESULT SetRegBinary(HKEY root, const wchar_t* subKey, const wchar_t* valueName, const BYTE* data, DWORD size)
 {
-    HKEY key = nullptr;
-    const LONG res = RegCreateKeyExW(
-        root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
-    if (res != ERROR_SUCCESS)
-        return HRESULT_FROM_WIN32(res);
-
-    const LONG setRes = RegSetValueExW(key, valueName, 0, REG_BINARY, data, size);
-    RegCloseKey(key);
-    return setRes == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(setRes);
+    return SetRegValue(root, subKey, valueName, REG_BINARY, data, size);
 }
 
 HRESULT CreateEmptyRegKey(HKEY root, const wchar_t* subKey)
@@ -82,6 +69,8 @@ std::wstring GetModulePath(HMODULE moduleHandle)
             path.resize(len);
             return path;
         }
+        if (path.size() >= 32768)
+            return {};
         path.resize(path.size() * 2);
     }
 }
@@ -229,12 +218,10 @@ HRESULT UnregisterCR3Codec(HKEY regRoot)
         std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kWicBitmapDecodersCategoryStr +
         L"\\Instance\\" + kClsidCR3WICDecoderStr;
 
-    HRESULT hr1 = DeleteRegTreeSafe(regRoot, wicCategoryInstanceKey.c_str());
-    HRESULT hr2 = DeleteRegTreeSafe(regRoot, clsidBase.c_str());
+    const HRESULT hr1 = DeleteRegTreeSafe(regRoot, wicCategoryInstanceKey.c_str());
+    const HRESULT hr2 = DeleteRegTreeSafe(regRoot, clsidBase.c_str());
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
-    if (FAILED(hr1))
-        return hr1;
-    return hr2;
+    return FAILED(hr1) ? hr1 : hr2;
 }

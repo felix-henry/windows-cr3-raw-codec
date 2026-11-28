@@ -1,15 +1,43 @@
 #include "CR3Decoder.h"
 #include "ClassFactory.h"
+#include "ComUtil.h"
 #include "Guid.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <new>
 
 namespace
 {
+template <typename Fn>
+HRESULT GuardComBoundary(Fn&& fn)
+{
+    try
+    {
+        return fn();
+    }
+    catch (const std::bad_alloc&)
+    {
+        return E_OUTOFMEMORY;
+    }
+    catch (...)
+    {
+        return E_FAIL;
+    }
+}
+
+DWORD ClampToDword(double v)
+{
+    if (!std::isfinite(v) || v <= 0.0)
+        return 0;
+    constexpr double kMax = static_cast<double>((std::numeric_limits<DWORD>::max)());
+    if (v >= kMax)
+        return (std::numeric_limits<DWORD>::max)();
+    return static_cast<DWORD>(std::round(v));
+}
 HRESULT CopyImageRect(const DecodedImageBGR& img, const WICRect* prc, UINT cbStride, UINT cbBufferSize, BYTE* pbBuffer)
 {
     if (!pbBuffer)
@@ -74,12 +102,21 @@ std::shared_ptr<const DecodedImageBGR> DownsampleHalf2x2To24bpp(const DecodedIma
     if (src.width < 2 || src.height < 2)
         return nullptr;
 
+    const uint32_t dstW = src.width / 2u;
+    const uint32_t dstH = src.height / 2u;
+    const uint64_t stride64 = static_cast<uint64_t>(dstW) * 3u;
+    if (stride64 == 0 || stride64 > (std::numeric_limits<uint32_t>::max)())
+        return nullptr;
+    const uint32_t dstStride = static_cast<uint32_t>(stride64);
+    if (static_cast<uint64_t>(dstH) > (std::numeric_limits<size_t>::max)() / dstStride)
+        return nullptr;
+
     auto dst = std::make_shared<DecodedImageBGR>();
-    dst->width = src.width / 2u;
-    dst->height = src.height / 2u;
+    dst->width = dstW;
+    dst->height = dstH;
     dst->bytesPerPixel = 3;
     dst->pixelFormat = GUID_WICPixelFormat24bppBGR;
-    dst->stride = dst->width * 3u;
+    dst->stride = dstStride;
     dst->pixels.resize(static_cast<size_t>(dst->stride) * dst->height);
 
     if (src.bytesPerPixel == 3)
@@ -199,15 +236,15 @@ void WriteSignedRationalMeta(IWICMetadataQueryWriter* qw, const wchar_t* name, i
 
 void WriteGpsCoordMeta(IWICMetadataQueryWriter* qw, const wchar_t* name, const float dms[3])
 {
-    if (!qw || !name)
+    if (!qw || !name || !std::isfinite(dms[0]) || !std::isfinite(dms[1]) || !std::isfinite(dms[2]))
         return;
 
     ULARGE_INTEGER elems[3]{};
-    elems[0].LowPart = static_cast<DWORD>(std::round(std::max(0.0f, dms[0])));
+    elems[0].LowPart = ClampToDword(dms[0]);
     elems[0].HighPart = 1u;
-    elems[1].LowPart = static_cast<DWORD>(std::round(std::max(0.0f, dms[1])));
+    elems[1].LowPart = ClampToDword(dms[1]);
     elems[1].HighPart = 1u;
-    elems[2].LowPart = static_cast<DWORD>(std::round(std::max(0.0f, dms[2]) * 10000.0f));
+    elems[2].LowPart = ClampToDword(static_cast<double>(dms[2]) * 10000.0);
     elems[2].HighPart = 10000u;
 
     PROPVARIANT pv;
@@ -220,7 +257,7 @@ void WriteGpsCoordMeta(IWICMetadataQueryWriter* qw, const wchar_t* name, const f
 
 void FloatToRational(float value, uint32_t& outNum, uint32_t& outDen)
 {
-    if (value <= 0.0f)
+    if (!std::isfinite(value) || value <= 0.0f)
     {
         outNum = 0;
         outDen = 1;
@@ -231,18 +268,20 @@ void FloatToRational(float value, uint32_t& outNum, uint32_t& outDen)
     {
         const double inv = 1.0 / static_cast<double>(value);
         const double rounded = std::round(inv);
-        if (rounded >= 1.0 && std::abs(inv - rounded) / inv < 0.02)
+        if (std::isfinite(rounded) && rounded >= 1.0 &&
+            rounded <= static_cast<double>((std::numeric_limits<uint32_t>::max)()) &&
+            std::abs(inv - rounded) / inv < 0.02)
         {
             outNum = 1;
             outDen = static_cast<uint32_t>(rounded);
             return;
         }
-        outNum = static_cast<uint32_t>(std::round(static_cast<double>(value) * 1000000.0));
+        outNum = ClampToDword(static_cast<double>(value) * 1000000.0);
         outDen = 1000000u;
         return;
     }
 
-    outNum = static_cast<uint32_t>(std::round(static_cast<double>(value) * 100.0));
+    outNum = ClampToDword(static_cast<double>(value) * 100.0);
     outDen = 100u;
 }
 
@@ -276,6 +315,7 @@ HRESULT EnsureMetadataBuiltLocked(CR3DecoderState& state)
 
     state.metadataAttempted = true;
 
+    ComInitGuard comGuard;
     IWICImagingFactory* factory = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (FAILED(hr) || !factory)
@@ -347,7 +387,7 @@ HRESULT EnsureMetadataBuiltLocked(CR3DecoderState& state)
                         }
                         if (m.exposureProgram >= 0 && m.exposureProgram <= 8)
                             WriteUint16Meta(qw, L"/ifd/exif/{ushort=34850}", static_cast<uint16_t>(m.exposureProgram));
-                        if (m.isoSpeed > 0.0f && m.isoSpeed <= 65535.0f)
+                        if (std::isfinite(m.isoSpeed) && m.isoSpeed > 0.0f && m.isoSpeed <= 65535.0f)
                             WriteUint16Meta(qw, L"/ifd/exif/{ushort=34855}", static_cast<uint16_t>(std::round(m.isoSpeed)));
                         if (m.hasExposureBias)
                             WriteSignedRationalMeta(qw, L"/ifd/exif/{ushort=37380}", m.exposureBiasNum, m.exposureBiasDen);
@@ -384,9 +424,12 @@ HRESULT EnsureMetadataBuiltLocked(CR3DecoderState& state)
                                 WriteGpsCoordMeta(qw, L"/ifd/gps/{ushort=4}", m.gpsLon);
                             }
                             WriteUint8Meta(qw, L"/ifd/gps/{ushort=5}", (m.gpsAltRef == 1) ? 1 : 0);
-                            uint32_t altNum = 0, altDen = 1;
-                            FloatToRational(std::abs(m.gpsAltitude), altNum, altDen);
-                            WriteRationalMeta(qw, L"/ifd/gps/{ushort=6}", altNum, altDen);
+                            if (std::isfinite(m.gpsAltitude))
+                            {
+                                uint32_t altNum = 0, altDen = 1;
+                                FloatToRational(std::abs(m.gpsAltitude), altNum, altDen);
+                                WriteRationalMeta(qw, L"/ifd/gps/{ushort=6}", altNum, altDen);
+                            }
                         }
 
                         qw->Release();
@@ -433,6 +476,36 @@ HRESULT EnsureMetadataBuiltLocked(CR3DecoderState& state)
     memStream->Release();
     factory->Release();
     return hr;
+}
+
+HRESULT AcquireMetadataQueryReader(CR3DecoderState& state, IWICMetadataQueryReader** ppReader)
+{
+    if (!ppReader)
+        return E_INVALIDARG;
+    *ppReader = nullptr;
+
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const HRESULT hr = EnsureMetadataBuiltLocked(state);
+    if (FAILED(hr))
+        return hr;
+
+    state.metaQueryReader->AddRef();
+    *ppReader = state.metaQueryReader;
+    return S_OK;
+}
+
+HRESULT AcquireMetadataBlockReader(CR3DecoderState& state, IWICMetadataBlockReader** ppReader)
+{
+    *ppReader = nullptr;
+
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const HRESULT hr = EnsureMetadataBuiltLocked(state);
+    if (FAILED(hr))
+        return hr;
+
+    state.metaBlockReader->AddRef();
+    *ppReader = state.metaBlockReader;
+    return S_OK;
 }
 } // namespace
 
@@ -484,6 +557,8 @@ HRESULT STDMETHODCALLTYPE CR3BitmapSource::GetSize(UINT* puiWidth, UINT* puiHeig
 {
     if (!puiWidth || !puiHeight)
         return E_INVALIDARG;
+    if (!image_)
+        return E_UNEXPECTED;
 
     *puiWidth = image_->width;
     *puiHeight = image_->height;
@@ -494,6 +569,8 @@ HRESULT STDMETHODCALLTYPE CR3BitmapSource::GetPixelFormat(WICPixelFormatGUID* pP
 {
     if (!pPixelFormat)
         return E_INVALIDARG;
+    if (!image_)
+        return E_UNEXPECTED;
 
     *pPixelFormat = image_->pixelFormat;
     return S_OK;
@@ -516,7 +593,11 @@ HRESULT STDMETHODCALLTYPE CR3BitmapSource::CopyPalette(IWICPalette* /*pIPalette*
 
 HRESULT STDMETHODCALLTYPE CR3BitmapSource::CopyPixels(const WICRect* prc, UINT cbStride, UINT cbBufferSize, BYTE* pbBuffer)
 {
-    return CopyImageRect(*image_, prc, cbStride, cbBufferSize, pbBuffer);
+    if (!image_)
+        return E_UNEXPECTED;
+    return GuardComBoundary([&]() {
+        return CopyImageRect(*image_, prc, cbStride, cbBufferSize, pbBuffer);
+    });
 }
 
 // ============================================================================
@@ -685,39 +766,35 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::CopyPixels(const WICRect* prc, UINT cb
     if (!pbBuffer)
         return E_INVALIDARG;
 
-    std::shared_ptr<const DecodedImageBGR> fullImage;
-    const HRESULT hr = getOrDecodeFullImage(fullImage);
-    if (FAILED(hr) || !fullImage)
-        return hr;
+    return GuardComBoundary([&]() -> HRESULT {
+        std::shared_ptr<const DecodedImageBGR> fullImage;
+        const HRESULT hr = getOrDecodeFullImage(fullImage);
+        if (FAILED(hr) || !fullImage)
+            return hr;
 
-    return CopyImageRect(*fullImage, prc, cbStride, cbBufferSize, pbBuffer);
+        return CopyImageRect(*fullImage, prc, cbStride, cbBufferSize, pbBuffer);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader)
 {
-    if (!ppIMetadataQueryReader)
-        return E_INVALIDARG;
-
-    *ppIMetadataQueryReader = nullptr;
-
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    const HRESULT hr = EnsureMetadataBuiltLocked(*state_);
-    if (FAILED(hr))
-        return hr;
-
-    state_->metaQueryReader->AddRef();
-    *ppIMetadataQueryReader = state_->metaQueryReader;
-    return S_OK;
+    return GuardComBoundary([&]() {
+        return AcquireMetadataQueryReader(*state_, ppIMetadataQueryReader);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount)
 {
-    int cs = 1;
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        cs = state_->info.metadata.exifColorSpace;
-    }
-    return ProvideColorContext(cs, cCount, ppIColorContexts, pcActualCount);
+    return GuardComBoundary([&]() -> HRESULT {
+        int cs = 1;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (!state_->initialized)
+                return WINCODEC_ERR_NOTINITIALIZED;
+            cs = state_->info.metadata.exifColorSpace;
+        }
+        return ProvideColorContext(cs, cCount, ppIColorContexts, pcActualCount);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetThumbnail(IWICBitmapSource** ppIThumbnail)
@@ -727,17 +804,19 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetThumbnail(IWICBitmapSource** ppIThu
 
     *ppIThumbnail = nullptr;
 
-    std::shared_ptr<const DecodedImageBGR> thumbPtr;
-    const HRESULT hr = getOrDecodeHalfImage(thumbPtr);
-    if (FAILED(hr) || !thumbPtr)
-        return hr;
+    return GuardComBoundary([&]() -> HRESULT {
+        std::shared_ptr<const DecodedImageBGR> thumbPtr;
+        const HRESULT hr = getOrDecodeHalfImage(thumbPtr);
+        if (FAILED(hr) || !thumbPtr)
+            return hr;
 
-    CR3BitmapSource* source = new (std::nothrow) CR3BitmapSource(std::move(thumbPtr));
-    if (!source)
-        return E_OUTOFMEMORY;
+        CR3BitmapSource* source = new (std::nothrow) CR3BitmapSource(std::move(thumbPtr));
+        if (!source)
+            return E_OUTOFMEMORY;
 
-    *ppIThumbnail = source;
-    return S_OK;
+        *ppIThumbnail = source;
+        return S_OK;
+    });
 }
 
 // ============================================================================
@@ -762,116 +841,117 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::CopyPixels(
     if ((static_cast<DWORD>(dstTransform) & ~kValidTransformMask) != 0)
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
 
-    UINT fullW = 0, fullH = 0, halfW = 0, halfH = 0;
-    WICPixelFormatGUID nativeFmt = GUID_WICPixelFormat24bppBGR;
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (!state_->initialized)
-            return WINCODEC_ERR_NOTINITIALIZED;
-        fullW = state_->info.width;
-        fullH = state_->info.height;
-        halfW = state_->info.halfWidth;
-        halfH = state_->info.halfHeight;
-        nativeFmt = (state_->info.outputBps == 16) ? GUID_WICPixelFormat48bppBGR : GUID_WICPixelFormat24bppBGR;
-    }
+    return GuardComBoundary([&]() -> HRESULT {
+        UINT halfW = 0, halfH = 0;
+        WICPixelFormatGUID nativeFmt = GUID_WICPixelFormat24bppBGR;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (!state_->initialized)
+                return WINCODEC_ERR_NOTINITIALIZED;
+            halfW = state_->info.halfWidth;
+            halfH = state_->info.halfHeight;
+            nativeFmt = (state_->info.outputBps == 16) ? GUID_WICPixelFormat48bppBGR : GUID_WICPixelFormat24bppBGR;
+        }
 
-    const WICPixelFormatGUID targetFmt = pguidDstFormat ? *pguidDstFormat : nativeFmt;
-    if (targetFmt != GUID_WICPixelFormat24bppBGR && targetFmt != GUID_WICPixelFormat48bppBGR)
-        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        const WICPixelFormatGUID targetFmt = pguidDstFormat ? *pguidDstFormat : nativeFmt;
+        if (targetFmt != GUID_WICPixelFormat24bppBGR && targetFmt != GUID_WICPixelFormat48bppBGR)
+            return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
 
-    std::shared_ptr<const DecodedImageBGR> srcImg;
-    HRESULT hr = S_OK;
-    if (halfW > 0 && halfH > 0 && uiWidth <= halfW && uiHeight <= halfH)
-        hr = getOrDecodeHalfImage(srcImg);
-    else
-        hr = getOrDecodeFullImage(srcImg);
+        std::shared_ptr<const DecodedImageBGR> srcImg;
+        HRESULT hr = S_OK;
+        if (halfW > 0 && halfH > 0 && uiWidth <= halfW && uiHeight <= halfH)
+            hr = getOrDecodeHalfImage(srcImg);
+        else
+            hr = getOrDecodeFullImage(srcImg);
 
-    if (FAILED(hr) || !srcImg)
-        return hr;
+        if (FAILED(hr) || !srcImg)
+            return hr;
 
-    // Fast direct copy when size, format, and orientation already match
-    if (dstTransform == WICBitmapTransformRotate0 &&
-        srcImg->width == uiWidth && srcImg->height == uiHeight && srcImg->pixelFormat == targetFmt)
-    {
-        return CopyImageRect(*srcImg, prc, nStride, cbBufferSize, pbBuffer);
-    }
+        // Fast direct copy when size, format, and orientation already match
+        if (dstTransform == WICBitmapTransformRotate0 &&
+            srcImg->width == uiWidth && srcImg->height == uiHeight && srcImg->pixelFormat == targetFmt)
+        {
+            return CopyImageRect(*srcImg, prc, nStride, cbBufferSize, pbBuffer);
+        }
 
-    // Canonical WIC transform order: Scale (uiWidth x uiHeight) -> Crop (prc) -> Flip/Rotate (dstTransform)
-    CR3BitmapSource* rawSource = new (std::nothrow) CR3BitmapSource(srcImg);
-    if (!rawSource)
-        return E_OUTOFMEMORY;
+        // Canonical WIC transform order: Scale (uiWidth x uiHeight) -> Crop (prc) -> Flip/Rotate (dstTransform)
+        ComInitGuard comGuard;
+        CR3BitmapSource* rawSource = new (std::nothrow) CR3BitmapSource(srcImg);
+        if (!rawSource)
+            return E_OUTOFMEMORY;
 
-    IWICImagingFactory* factory = nullptr;
-    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (FAILED(hr) || !factory)
-    {
+        IWICImagingFactory* factory = nullptr;
+        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        if (FAILED(hr) || !factory)
+        {
+            rawSource->Release();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        IWICBitmapSource* pipeline = rawSource;
+        IWICBitmapScaler* scaler = nullptr;
+        if (srcImg->width != uiWidth || srcImg->height != uiHeight)
+        {
+            hr = factory->CreateBitmapScaler(&scaler);
+            if (SUCCEEDED(hr) && scaler)
+                hr = scaler->Initialize(pipeline, uiWidth, uiHeight, WICBitmapInterpolationModeFant);
+            if (SUCCEEDED(hr) && scaler)
+                pipeline = scaler;
+        }
+
+        IWICBitmapClipper* clipper = nullptr;
+        const WICRect* finalCopyRect = prc;
+        if (SUCCEEDED(hr) && prc && dstTransform != WICBitmapTransformRotate0)
+        {
+            hr = factory->CreateBitmapClipper(&clipper);
+            if (SUCCEEDED(hr) && clipper)
+                hr = clipper->Initialize(pipeline, prc);
+            if (SUCCEEDED(hr) && clipper)
+            {
+                pipeline = clipper;
+                finalCopyRect = nullptr;
+            }
+        }
+
+        IWICBitmapFlipRotator* rotator = nullptr;
+        if (SUCCEEDED(hr) && dstTransform != WICBitmapTransformRotate0)
+        {
+            hr = factory->CreateBitmapFlipRotator(&rotator);
+            if (SUCCEEDED(hr) && rotator)
+                hr = rotator->Initialize(pipeline, dstTransform);
+            if (SUCCEEDED(hr) && rotator)
+                pipeline = rotator;
+        }
+
+        IWICFormatConverter* conv = nullptr;
+        WICPixelFormatGUID pipelineFmt = srcImg->pixelFormat;
+        if (SUCCEEDED(hr) && pipelineFmt != targetFmt)
+        {
+            hr = factory->CreateFormatConverter(&conv);
+            if (SUCCEEDED(hr) && conv)
+            {
+                hr = conv->Initialize(
+                    pipeline, targetFmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+            }
+            if (SUCCEEDED(hr) && conv)
+                pipeline = conv;
+        }
+
+        if (SUCCEEDED(hr))
+            hr = pipeline->CopyPixels(finalCopyRect, nStride, cbBufferSize, pbBuffer);
+
+        if (conv)
+            conv->Release();
+        if (rotator)
+            rotator->Release();
+        if (clipper)
+            clipper->Release();
+        if (scaler)
+            scaler->Release();
         rawSource->Release();
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-
-    IWICBitmapSource* pipeline = rawSource;
-    IWICBitmapScaler* scaler = nullptr;
-    if (srcImg->width != uiWidth || srcImg->height != uiHeight)
-    {
-        hr = factory->CreateBitmapScaler(&scaler);
-        if (SUCCEEDED(hr) && scaler)
-            hr = scaler->Initialize(pipeline, uiWidth, uiHeight, WICBitmapInterpolationModeFant);
-        if (SUCCEEDED(hr) && scaler)
-            pipeline = scaler;
-    }
-
-    IWICBitmapClipper* clipper = nullptr;
-    const WICRect* finalCopyRect = prc;
-    if (SUCCEEDED(hr) && prc && dstTransform != WICBitmapTransformRotate0)
-    {
-        hr = factory->CreateBitmapClipper(&clipper);
-        if (SUCCEEDED(hr) && clipper)
-            hr = clipper->Initialize(pipeline, prc);
-        if (SUCCEEDED(hr) && clipper)
-        {
-            pipeline = clipper;
-            finalCopyRect = nullptr;
-        }
-    }
-
-    IWICBitmapFlipRotator* rotator = nullptr;
-    if (SUCCEEDED(hr) && dstTransform != WICBitmapTransformRotate0)
-    {
-        hr = factory->CreateBitmapFlipRotator(&rotator);
-        if (SUCCEEDED(hr) && rotator)
-            hr = rotator->Initialize(pipeline, dstTransform);
-        if (SUCCEEDED(hr) && rotator)
-            pipeline = rotator;
-    }
-
-    IWICFormatConverter* conv = nullptr;
-    WICPixelFormatGUID pipelineFmt = srcImg->pixelFormat;
-    if (SUCCEEDED(hr) && pipelineFmt != targetFmt)
-    {
-        hr = factory->CreateFormatConverter(&conv);
-        if (SUCCEEDED(hr) && conv)
-        {
-            hr = conv->Initialize(
-                pipeline, targetFmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-        }
-        if (SUCCEEDED(hr) && conv)
-            pipeline = conv;
-    }
-
-    if (SUCCEEDED(hr))
-        hr = pipeline->CopyPixels(finalCopyRect, nStride, cbBufferSize, pbBuffer);
-
-    if (conv)
-        conv->Release();
-    if (rotator)
-        rotator->Release();
-    if (clipper)
-        clipper->Release();
-    if (scaler)
-        scaler->Release();
-    rawSource->Release();
-    factory->Release();
-    return hr;
+        factory->Release();
+        return hr;
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetClosestSize(UINT* puiWidth, UINT* puiHeight)
@@ -949,12 +1029,15 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetCount(UINT* pcCount)
 
     *pcCount = 0;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    const HRESULT hr = EnsureMetadataBuiltLocked(*state_);
-    if (FAILED(hr))
+    return GuardComBoundary([&]() -> HRESULT {
+        IWICMetadataBlockReader* blockReader = nullptr;
+        HRESULT hr = AcquireMetadataBlockReader(*state_, &blockReader);
+        if (FAILED(hr))
+            return hr;
+        hr = blockReader->GetCount(pcCount);
+        blockReader->Release();
         return hr;
-
-    return state_->metaBlockReader->GetCount(pcCount);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetReaderByIndex(UINT nIndex, IWICMetadataReader** ppIMetadataReader)
@@ -964,12 +1047,15 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetReaderByIndex(UINT nIndex, IWICMeta
 
     *ppIMetadataReader = nullptr;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    const HRESULT hr = EnsureMetadataBuiltLocked(*state_);
-    if (FAILED(hr))
+    return GuardComBoundary([&]() -> HRESULT {
+        IWICMetadataBlockReader* blockReader = nullptr;
+        HRESULT hr = AcquireMetadataBlockReader(*state_, &blockReader);
+        if (FAILED(hr))
+            return hr;
+        hr = blockReader->GetReaderByIndex(nIndex, ppIMetadataReader);
+        blockReader->Release();
         return hr;
-
-    return state_->metaBlockReader->GetReaderByIndex(nIndex, ppIMetadataReader);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetEnumerator(IEnumUnknown** ppIEnumMetadata)
@@ -979,12 +1065,15 @@ HRESULT STDMETHODCALLTYPE CR3FrameDecode::GetEnumerator(IEnumUnknown** ppIEnumMe
 
     *ppIEnumMetadata = nullptr;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    const HRESULT hr = EnsureMetadataBuiltLocked(*state_);
-    if (FAILED(hr))
+    return GuardComBoundary([&]() -> HRESULT {
+        IWICMetadataBlockReader* blockReader = nullptr;
+        HRESULT hr = AcquireMetadataBlockReader(*state_, &blockReader);
+        if (FAILED(hr))
+            return hr;
+        hr = blockReader->GetEnumerator(ppIEnumMetadata);
+        blockReader->Release();
         return hr;
-
-    return state_->metaBlockReader->GetEnumerator(ppIEnumMetadata);
+    });
 }
 
 // ============================================================================
@@ -1000,6 +1089,12 @@ CR3Decoder::CR3Decoder()
 CR3Decoder::~CR3Decoder()
 {
     ModuleRelease();
+}
+
+std::shared_ptr<CR3DecoderState> CR3Decoder::acquireState() const
+{
+    std::lock_guard<std::mutex> lock(decoderMutex_);
+    return state_;
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::QueryInterface(REFIID riid, void** ppvObject)
@@ -1050,30 +1145,24 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::Initialize(IStream* pIStream, WICDecodeOpt
     if (!pIStream)
         return E_INVALIDARG;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
+    return GuardComBoundary([&]() -> HRESULT {
+        auto newState = std::make_shared<CR3DecoderState>();
+        const HRESULT hr = LibRawProcessor::ReadHeader(pIStream, newState->info);
+        if (FAILED(hr))
+        {
+            std::lock_guard<std::mutex> lock(decoderMutex_);
+            state_ = std::move(newState);
+            return hr;
+        }
 
-    if (state_->stream)
-    {
-        state_->stream->Release();
-        state_->stream = nullptr;
-    }
-    state_->initialized = false;
-    state_->thumbnail.reset();
-    state_->preview.reset();
-    state_->fullImage.reset();
-    state_->releaseMetadataLocked();
-    state_->info = {};
+        pIStream->AddRef();
+        newState->stream = pIStream;
+        newState->initialized = true;
 
-    RawImageInfo info{};
-    const HRESULT hr = LibRawProcessor::ReadHeader(pIStream, info);
-    if (FAILED(hr))
-        return hr;
-
-    pIStream->AddRef();
-    state_->stream = pIStream;
-    state_->info = info;
-    state_->initialized = true;
-    return S_OK;
+        std::lock_guard<std::mutex> lock(decoderMutex_);
+        state_ = std::move(newState);
+        return S_OK;
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetContainerFormat(GUID* pguidContainerFormat)
@@ -1092,22 +1181,25 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::GetDecoderInfo(IWICBitmapDecoderInfo** ppI
 
     *ppIDecoderInfo = nullptr;
 
-    IWICImagingFactory* factory = nullptr;
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (FAILED(hr))
+    return GuardComBoundary([&]() -> HRESULT {
+        ComInitGuard comGuard;
+        IWICImagingFactory* factory = nullptr;
+        HRESULT hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        if (FAILED(hr))
+            return hr;
+
+        IWICComponentInfo* compInfo = nullptr;
+        hr = factory->CreateComponentInfo(CLSID_CR3WICDecoder, &compInfo);
+        if (SUCCEEDED(hr))
+        {
+            hr = compInfo->QueryInterface(IID_PPV_ARGS(ppIDecoderInfo));
+            compInfo->Release();
+        }
+
+        factory->Release();
         return hr;
-
-    IWICComponentInfo* compInfo = nullptr;
-    hr = factory->CreateComponentInfo(CLSID_CR3WICDecoder, &compInfo);
-    if (SUCCEEDED(hr))
-    {
-        hr = compInfo->QueryInterface(IID_PPV_ARGS(ppIDecoderInfo));
-        compInfo->Release();
-    }
-
-    factory->Release();
-    return hr;
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::CopyPalette(IWICPalette* /*pIPalette*/)
@@ -1117,19 +1209,10 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::CopyPalette(IWICPalette* /*pIPalette*/)
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetMetadataQueryReader(IWICMetadataQueryReader** ppIMetadataQueryReader)
 {
-    if (!ppIMetadataQueryReader)
-        return E_INVALIDARG;
-
-    *ppIMetadataQueryReader = nullptr;
-
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    const HRESULT hr = EnsureMetadataBuiltLocked(*state_);
-    if (FAILED(hr))
-        return hr;
-
-    state_->metaQueryReader->AddRef();
-    *ppIMetadataQueryReader = state_->metaQueryReader;
-    return S_OK;
+    return GuardComBoundary([&]() -> HRESULT {
+        auto state = acquireState();
+        return AcquireMetadataQueryReader(*state, ppIMetadataQueryReader);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetPreview(IWICBitmapSource** ppIBitmapSource)
@@ -1139,60 +1222,68 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::GetPreview(IWICBitmapSource** ppIBitmapSou
 
     *ppIBitmapSource = nullptr;
 
-    std::shared_ptr<const DecodedImageBGR> previewPtr;
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (!state_->initialized || !state_->stream)
-            return WINCODEC_ERR_NOTINITIALIZED;
-
-        if (!state_->preview)
+    return GuardComBoundary([&]() -> HRESULT {
+        auto state = acquireState();
+        std::shared_ptr<const DecodedImageBGR> previewPtr;
         {
-            if (state_->fullImage)
-                state_->preview = DownsampleHalf2x2To24bpp(*state_->fullImage);
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->initialized || !state->stream)
+                return WINCODEC_ERR_NOTINITIALIZED;
 
-            if (!state_->preview && state_->info.embeddedJpegLength > 0)
+            if (!state->preview)
             {
-                auto fastPreview = std::make_shared<DecodedImageBGR>();
-                if (SUCCEEDED(LibRawProcessor::DecodeEmbeddedJpegFromStream(
-                        state_->stream,
-                        state_->info.embeddedJpegOffset,
-                        state_->info.embeddedJpegLength,
-                        state_->info.embeddedJpegFlip,
-                        *fastPreview)))
+                if (state->fullImage)
+                    state->preview = DownsampleHalf2x2To24bpp(*state->fullImage);
+
+                if (!state->preview && state->info.embeddedJpegLength > 0)
                 {
-                    state_->preview = std::move(fastPreview);
+                    auto fastPreview = std::make_shared<DecodedImageBGR>();
+                    if (SUCCEEDED(LibRawProcessor::DecodeEmbeddedJpegFromStream(
+                            state->stream,
+                            state->info.embeddedJpegOffset,
+                            state->info.embeddedJpegLength,
+                            state->info.embeddedJpegFlip,
+                            *fastPreview)))
+                    {
+                        state->preview = std::move(fastPreview);
+                    }
+                }
+
+                if (!state->preview)
+                {
+                    auto decodedPreview = std::make_shared<DecodedImageBGR>();
+                    const HRESULT hr = LibRawProcessor::DecodeToImage(
+                        state->stream, CR3DecodeMode::PreviewJpeg, *decodedPreview);
+                    if (FAILED(hr))
+                        return hr;
+                    state->preview = std::move(decodedPreview);
                 }
             }
-
-            if (!state_->preview)
-            {
-                auto decodedPreview = std::make_shared<DecodedImageBGR>();
-                const HRESULT hr = LibRawProcessor::DecodeToImage(
-                    state_->stream, CR3DecodeMode::PreviewJpeg, *decodedPreview);
-                if (FAILED(hr))
-                    return hr;
-                state_->preview = std::move(decodedPreview);
-            }
+            previewPtr = state->preview;
         }
-        previewPtr = state_->preview;
-    }
 
-    CR3BitmapSource* source = new (std::nothrow) CR3BitmapSource(std::move(previewPtr));
-    if (!source)
-        return E_OUTOFMEMORY;
+        CR3BitmapSource* source = new (std::nothrow) CR3BitmapSource(std::move(previewPtr));
+        if (!source)
+            return E_OUTOFMEMORY;
 
-    *ppIBitmapSource = source;
-    return S_OK;
+        *ppIBitmapSource = source;
+        return S_OK;
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount)
 {
-    int cs = 1;
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        cs = state_->info.metadata.exifColorSpace;
-    }
-    return ProvideColorContext(cs, cCount, ppIColorContexts, pcActualCount);
+    return GuardComBoundary([&]() -> HRESULT {
+        auto state = acquireState();
+        int cs = 1;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->initialized)
+                return WINCODEC_ERR_NOTINITIALIZED;
+            cs = state->info.metadata.exifColorSpace;
+        }
+        return ProvideColorContext(cs, cCount, ppIColorContexts, pcActualCount);
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetThumbnail(IWICBitmapSource** ppIThumbnail)
@@ -1217,12 +1308,15 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::GetFrameCount(UINT* pCount)
     if (!pCount)
         return E_INVALIDARG;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->initialized)
-        return WINCODEC_ERR_NOTINITIALIZED;
+    return GuardComBoundary([&]() -> HRESULT {
+        auto state = acquireState();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->initialized)
+            return WINCODEC_ERR_NOTINITIALIZED;
 
-    *pCount = 1;
-    return S_OK;
+        *pCount = 1;
+        return S_OK;
+    });
 }
 
 HRESULT STDMETHODCALLTYPE CR3Decoder::GetFrame(UINT index, IWICBitmapFrameDecode** ppIBitmapFrame)
@@ -1232,17 +1326,22 @@ HRESULT STDMETHODCALLTYPE CR3Decoder::GetFrame(UINT index, IWICBitmapFrameDecode
 
     *ppIBitmapFrame = nullptr;
 
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->initialized)
-        return WINCODEC_ERR_NOTINITIALIZED;
+    return GuardComBoundary([&]() -> HRESULT {
+        auto state = acquireState();
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->initialized)
+                return WINCODEC_ERR_NOTINITIALIZED;
+        }
 
-    if (index != 0)
-        return WINCODEC_ERR_FRAMEMISSING;
+        if (index != 0)
+            return WINCODEC_ERR_FRAMEMISSING;
 
-    CR3FrameDecode* frame = new (std::nothrow) CR3FrameDecode(state_);
-    if (!frame)
-        return E_OUTOFMEMORY;
+        CR3FrameDecode* frame = new (std::nothrow) CR3FrameDecode(std::move(state));
+        if (!frame)
+            return E_OUTOFMEMORY;
 
-    *ppIBitmapFrame = frame;
-    return S_OK;
+        *ppIBitmapFrame = frame;
+        return S_OK;
+    });
 }

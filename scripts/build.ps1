@@ -129,7 +129,22 @@ if ($Package) {
 
     $zipPath = Join-Path $distDir "CR3WICCodec-$Arch-portable.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-    Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $stagePrefixLen = $stageDir.TrimEnd('\').Length + 1
+        Get-ChildItem -Path $stageDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $entryName = $_.FullName.Substring($stagePrefixLen) -replace '\\', '/'
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zipArchive,
+                $_.FullName,
+                $entryName,
+                [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $zipArchive.Dispose()
+    }
     Write-Host "   Portable ZIP erstellt: $zipPath" -ForegroundColor Green
 
     $appVersion = "0.0.0"

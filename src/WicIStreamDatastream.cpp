@@ -1,35 +1,82 @@
 #include "WicIStreamDatastream.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
+
+namespace
+{
+bool SafeAddClamped(INT64 base, INT64 offset, INT64 maxVal, INT64& outResult)
+{
+    if (offset > 0 && base > (std::numeric_limits<INT64>::max)() - offset)
+    {
+        outResult = maxVal;
+        return true;
+    }
+    if (offset < 0 && base < (std::numeric_limits<INT64>::min)() - offset)
+    {
+        outResult = 0;
+        return true;
+    }
+
+    INT64 target = base + offset;
+    if (target < 0)
+        target = 0;
+    else if (target > maxVal)
+        target = maxVal;
+
+    outResult = target;
+    return true;
+}
+} // namespace
 
 WicIStreamDatastream::WicIStreamDatastream(IStream* stream)
-    : stream_(stream)
 {
-    if (!stream_)
+    if (!stream)
         return;
 
+    try
+    {
+        for (auto& slot : cache_)
+            slot.data.resize(kBlockSize);
+    }
+    catch (...)
+    {
+        valid_ = false;
+        return;
+    }
+
+    stream_ = stream;
     stream_->AddRef();
-    for (auto& slot : cache_)
-        slot.data.resize(kBlockSize);
 
     STATSTG stat{};
     if (SUCCEEDED(stream_->Stat(&stat, STATFLAG_NONAME)))
     {
-        totalSize_ = static_cast<INT64>(stat.cbSize.QuadPart);
-        valid_ = seekUnderlying(0);
+        if (stat.cbSize.QuadPart <= static_cast<ULONGLONG>((std::numeric_limits<INT64>::max)()))
+        {
+            totalSize_ = static_cast<INT64>(stat.cbSize.QuadPart);
+            valid_ = seekUnderlying(0);
+        }
     }
     else
     {
         LARGE_INTEGER zero{};
         ULARGE_INTEGER endPos{};
-        if (SUCCEEDED(stream_->Seek(zero, STREAM_SEEK_END, &endPos)))
+        if (SUCCEEDED(stream_->Seek(zero, STREAM_SEEK_END, &endPos)) &&
+            endPos.QuadPart <= static_cast<ULONGLONG>((std::numeric_limits<INT64>::max)()))
         {
             totalSize_ = static_cast<INT64>(endPos.QuadPart);
             streamPos_ = totalSize_;
             valid_ = seekUnderlying(0);
         }
+    }
+
+    if (!valid_)
+    {
+        stream_->Release();
+        stream_ = nullptr;
     }
 }
 
@@ -49,7 +96,7 @@ int WicIStreamDatastream::valid()
 
 bool WicIStreamDatastream::seekUnderlying(INT64 offset)
 {
-    if (!stream_)
+    if (!stream_ || offset < 0)
         return false;
     if (streamPos_ == offset)
         return true;
@@ -58,9 +105,14 @@ bool WicIStreamDatastream::seekUnderlying(INT64 offset)
     li.QuadPart = offset;
     ULARGE_INTEGER newPos{};
     if (FAILED(stream_->Seek(li, STREAM_SEEK_SET, &newPos)))
+    {
+        streamPos_ = -1;
         return false;
+    }
 
-    streamPos_ = static_cast<INT64>(newPos.QuadPart);
+    streamPos_ = (newPos.QuadPart <= static_cast<ULONGLONG>((std::numeric_limits<INT64>::max)()))
+                     ? static_cast<INT64>(newPos.QuadPart)
+                     : -1;
     return true;
 }
 
@@ -100,18 +152,25 @@ WicIStreamDatastream::CacheSlot* WicIStreamDatastream::loadBlockForOffset(INT64 
 
     const ULONG toRead = static_cast<ULONG>(std::min<INT64>(kBlockSize, totalSize_ - alignedStart));
     ULONG totalRead = 0;
+    bool readError = false;
     while (totalRead < toRead)
     {
         ULONG chunk = 0;
         const HRESULT hr = stream_->Read(victim->data.data() + totalRead, toRead - totalRead, &chunk);
-        if (FAILED(hr) || chunk == 0)
+        if (FAILED(hr))
+        {
+            readError = true;
+            break;
+        }
+        if (chunk == 0)
             break;
         totalRead += chunk;
     }
+
+    streamPos_ = readError ? -1 : (alignedStart + static_cast<INT64>(totalRead));
     if (totalRead == 0)
         return nullptr;
 
-    streamPos_ += totalRead;
     victim->blockStart = alignedStart;
     victim->blockEnd = alignedStart + totalRead;
     victim->lastUsedSeq = ++accessSeq_;
@@ -129,13 +188,16 @@ int WicIStreamDatastream::read(void* ptr, size_t size, size_t nmemb)
     if (nmemb > (std::numeric_limits<size_t>::max)() / size)
         return 0;
 
-    size_t remaining = size * nmemb;
-    if (pos_ >= totalSize_)
+    if (pos_ < 0 || pos_ >= totalSize_)
         return 0;
 
+    size_t remaining = size * nmemb;
     const INT64 avail = totalSize_ - pos_;
-    if (static_cast<INT64>(remaining) > avail)
-        remaining = static_cast<size_t>(avail);
+    if (avail <= 0)
+        return 0;
+    const size_t availSz = static_cast<size_t>(avail);
+    if (remaining > availSz)
+        remaining = availSz;
 
     uint8_t* dst = static_cast<uint8_t*>(ptr);
     size_t totalCopied = 0;
@@ -164,7 +226,12 @@ int WicIStreamDatastream::read(void* ptr, size_t size, size_t nmemb)
                 std::min<size_t>(remaining, static_cast<size_t>((std::numeric_limits<ULONG>::max)())));
             ULONG chunkRead = 0;
             const HRESULT hr = stream_->Read(dst + totalCopied, chunkReq, &chunkRead);
-            if (FAILED(hr) || chunkRead == 0)
+            if (FAILED(hr))
+            {
+                streamPos_ = -1;
+                break;
+            }
+            if (chunkRead == 0)
                 break;
 
             streamPos_ += chunkRead;
@@ -179,7 +246,9 @@ int WicIStreamDatastream::read(void* ptr, size_t size, size_t nmemb)
         }
     }
 
-    return static_cast<int>(totalCopied / size);
+    const size_t itemsRead = totalCopied / size;
+    return static_cast<int>(
+        std::min<size_t>(itemsRead, static_cast<size_t>((std::numeric_limits<int>::max)())));
 }
 
 int WicIStreamDatastream::seek(INT64 offset, int whence)
@@ -187,27 +256,24 @@ int WicIStreamDatastream::seek(INT64 offset, int whence)
     if (!valid_)
         return -1;
 
-    INT64 target = 0;
+    INT64 base = 0;
     switch (whence)
     {
     case SEEK_SET:
-        target = offset;
+        base = 0;
         break;
     case SEEK_CUR:
-        target = pos_ + offset;
+        base = pos_;
         break;
     case SEEK_END:
-        target = totalSize_ + offset;
+        base = totalSize_;
         break;
     default:
         return -1;
     }
 
-    if (target < 0)
-        target = 0;
-    else if (target > totalSize_)
-        target = totalSize_;
-
+    INT64 target = 0;
+    SafeAddClamped(base, offset, totalSize_, target);
     pos_ = target;
     return 0;
 }
@@ -224,7 +290,7 @@ INT64 WicIStreamDatastream::size()
 
 int WicIStreamDatastream::get_char()
 {
-    if (!valid_ || pos_ >= totalSize_)
+    if (!valid_ || pos_ < 0 || pos_ >= totalSize_)
         return -1;
 
     CacheSlot* slot = findSlotForOffset(pos_);
@@ -238,7 +304,7 @@ int WicIStreamDatastream::get_char()
 
 char* WicIStreamDatastream::gets(char* str, int sz)
 {
-    if (!valid_ || !str || sz < 1 || pos_ >= totalSize_)
+    if (!valid_ || !str || sz < 1 || pos_ < 0 || pos_ >= totalSize_)
         return nullptr;
 
     int i = 0;
@@ -278,17 +344,18 @@ int WicIStreamDatastream::scanf_one(const char* fmt, void* val)
     token[idx] = '\0';
 
     char* endPtr = nullptr;
+    errno = 0;
     if (std::strcmp(fmt, "%d") == 0)
     {
         const long parsed = std::strtol(token, &endPtr, 10);
-        if (endPtr == token)
+        if (endPtr == token || errno == ERANGE)
             return EOF;
         *static_cast<int*>(val) = static_cast<int>(parsed);
         return 1;
     }
 
     const float parsed = std::strtof(token, &endPtr);
-    if (endPtr == token)
+    if (endPtr == token || errno == ERANGE)
         return EOF;
     *static_cast<float*>(val) = parsed;
     return 1;

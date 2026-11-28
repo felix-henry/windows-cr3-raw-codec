@@ -1,10 +1,13 @@
 #include "LibRawProcessor.h"
+#include "ComUtil.h"
 #include "WicIStreamDatastream.h"
 #include <libraw/libraw.h>
 #include <wincodec.h>
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string_view>
 
 bool EnsureLibRawLoaded();
@@ -20,28 +23,6 @@ struct CodecTuning
     bool fastEmbeddedThumb = false;
     uint32_t outputBps = 8;       // 8 = 24bppBGR, 16 = 48bppBGR
     int outputColorSpace = 1;     // 1 = sRGB, 2 = Adobe RGB, 3 = Wide Gamut, 4 = ProPhoto, 5 = XYZ, 6 = ACES
-};
-
-class ComInitGuard
-{
-public:
-    ComInitGuard()
-    {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        shouldUninit_ = (hr == S_OK || hr == S_FALSE);
-    }
-
-    ~ComInitGuard()
-    {
-        if (shouldUninit_)
-            CoUninitialize();
-    }
-
-    ComInitGuard(const ComInitGuard&) = delete;
-    ComInitGuard& operator=(const ComInitGuard&) = delete;
-
-private:
-    bool shouldUninit_ = false;
 };
 
 uint32_t ReadBE32(const uint8_t* p)
@@ -116,17 +97,22 @@ std::string CopyTrimmedCString(const char* src, size_t maxLen)
 
 DWORD ReadRegistryDwordOrDefault(const wchar_t* valueName, DWORD defaultValue)
 {
-    DWORD value = defaultValue;
-    DWORD size = sizeof(value);
-    const LSTATUS status = RegGetValueW(
-        HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\CR3WICCodec",
-        valueName,
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &value,
-        &size);
-    return (status == ERROR_SUCCESS) ? value : defaultValue;
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE})
+    {
+        DWORD value = defaultValue;
+        DWORD size = sizeof(value);
+        const LSTATUS status = RegGetValueW(
+            root,
+            L"SOFTWARE\\CR3WICCodec",
+            valueName,
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            nullptr,
+            &value,
+            &size);
+        if (status == ERROR_SUCCESS)
+            return value;
+    }
+    return defaultValue;
 }
 
 CodecTuning LoadCodecTuning()
@@ -261,21 +247,28 @@ bool DecodeJpegBytesToImage(const uint8_t* data, size_t size, int fallbackFlip, 
                                 UINT w = 0, h = 0;
                                 if (SUCCEEDED(source->GetSize(&w, &h)) && w > 0 && h > 0)
                                 {
-                                    const UINT stride = w * 3u;
-                                    const size_t totalBytes = static_cast<size_t>(stride) * h;
-                                    outImage.width = w;
-                                    outImage.height = h;
-                                    outImage.stride = stride;
-                                    outImage.bytesPerPixel = 3;
-                                    outImage.pixelFormat = GUID_WICPixelFormat24bppBGR;
-                                    outImage.pixels.resize(totalBytes);
-                                    if (SUCCEEDED(source->CopyPixels(nullptr, stride, static_cast<UINT>(totalBytes), outImage.pixels.data())))
+                                    const uint64_t stride64 = static_cast<uint64_t>(w) * 3u;
+                                    const uint64_t totalBytes64 = stride64 * static_cast<uint64_t>(h);
+                                    if (stride64 <= (std::numeric_limits<UINT>::max)() &&
+                                        totalBytes64 <= (std::numeric_limits<UINT>::max)() &&
+                                        totalBytes64 <= (std::numeric_limits<size_t>::max)())
                                     {
-                                        ok = true;
-                                    }
-                                    else
-                                    {
-                                        outImage = {};
+                                        const UINT stride = static_cast<UINT>(stride64);
+                                        const size_t totalBytes = static_cast<size_t>(totalBytes64);
+                                        outImage.width = w;
+                                        outImage.height = h;
+                                        outImage.stride = stride;
+                                        outImage.bytesPerPixel = 3;
+                                        outImage.pixelFormat = GUID_WICPixelFormat24bppBGR;
+                                        outImage.pixels.resize(totalBytes);
+                                        if (SUCCEEDED(source->CopyPixels(nullptr, stride, static_cast<UINT>(totalBytes), outImage.pixels.data())))
+                                        {
+                                            ok = true;
+                                        }
+                                        else
+                                        {
+                                            outImage = {};
+                                        }
                                     }
                                 }
 
@@ -394,6 +387,16 @@ void ConfigureLibRawParams(LibRaw& processor, bool halfSize, const CodecTuning& 
     p.user_flip = -1;
 }
 
+// Allocate LibRaw (~750 KB) on the heap so Windows threadpool / RTWorkQ threads
+// with tight stack limits never hit STATUS_STACK_OVERFLOW in __chkstk.
+std::unique_ptr<LibRaw> CreateConfiguredLibRaw(bool halfSize, const CodecTuning& tuning)
+{
+    std::unique_ptr<LibRaw> processor(new (std::nothrow) LibRaw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK));
+    if (processor)
+        ConfigureLibRawParams(*processor, halfSize, tuning);
+    return processor;
+}
+
 void ExifTagCallback(void* context, int tag, int type, int len, unsigned int ord, void* ifp, INT64 /*base*/)
 {
     auto* meta = static_cast<RawMetadata*>(context);
@@ -407,9 +410,9 @@ void ExifTagCallback(void* context, int tag, int type, int len, unsigned int ord
     // IFD0 / SubIFD Copyright (0x8298)
     if (baseTag == 0x8298 && type == 2 && len > 0 && len < 256 && (ifdClass == 0x10 || ifdClass == 0))
     {
-        std::vector<char> buf(static_cast<size_t>(len), '\0');
-        if (ds->read(buf.data(), 1, static_cast<size_t>(len)) == len)
-            meta->copyright = CopyTrimmedCString(buf.data(), buf.size());
+        char buf[256]{};
+        if (ds->read(buf, 1, static_cast<size_t>(len)) == len)
+            meta->copyright = CopyTrimmedCString(buf, static_cast<size_t>(len));
         return;
     }
 
@@ -427,8 +430,16 @@ void ExifTagCallback(void* context, int tag, int type, int len, unsigned int ord
             if (den != 0)
             {
                 meta->hasExposureBias = true;
-                meta->exposureBiasNum = (den < 0) ? -num : num;
-                meta->exposureBiasDen = (den < 0) ? -den : den;
+                if (den < 0)
+                {
+                    meta->exposureBiasNum = (num == (std::numeric_limits<int32_t>::min)()) ? (std::numeric_limits<int32_t>::max)() : -num;
+                    meta->exposureBiasDen = (den == (std::numeric_limits<int32_t>::min)()) ? (std::numeric_limits<int32_t>::max)() : -den;
+                }
+                else
+                {
+                    meta->exposureBiasNum = num;
+                    meta->exposureBiasDen = den;
+                }
             }
         }
     }
@@ -452,9 +463,9 @@ void ExifTagCallback(void* context, int tag, int type, int len, unsigned int ord
     }
     else if (baseTag == 0x9291 && type == 2 && len > 0 && len < 32) // SubSecTimeOriginal (ASCII)
     {
-        std::vector<char> buf(static_cast<size_t>(len), '\0');
-        if (ds->read(buf.data(), 1, static_cast<size_t>(len)) == len)
-            meta->subSecTimeOriginal = CopyTrimmedCString(buf.data(), buf.size());
+        char buf[32]{};
+        if (ds->read(buf, 1, static_cast<size_t>(len)) == len)
+            meta->subSecTimeOriginal = CopyTrimmedCString(buf, static_cast<size_t>(len));
     }
 }
 
@@ -624,8 +635,7 @@ bool LibRawProcessor::ProbeStream(IStream* stream)
             return false;
 
         const uint32_t boxSize32 = ReadBE32(boxHdr);
-        if (std::memcmp(boxHdr + 4, "moov", 4) == 0)
-            return (boxSize32 == 0 || boxSize32 >= 8);
+        const bool isMoov = (std::memcmp(boxHdr + 4, "moov", 4) == 0);
 
         uint64_t boxSize = boxSize32;
         if (boxSize32 == 1)
@@ -636,10 +646,15 @@ bool LibRawProcessor::ProbeStream(IStream* stream)
             if (boxSize < 16)
                 return false;
         }
-        else if (boxSize32 == 0 || boxSize < 8)
+        else if (boxSize32 != 0 && boxSize < 8)
         {
             return false;
         }
+
+        if (isMoov)
+            return true;
+        if (boxSize32 == 0)
+            return false;
 
         if (offset > (std::numeric_limits<uint64_t>::max)() - boxSize)
             return false;
@@ -664,16 +679,18 @@ HRESULT LibRawProcessor::ReadHeader(IStream* stream, RawImageInfo& outInfo)
         if (!datastream.valid())
             return WINCODEC_ERR_STREAMREAD;
 
-        LibRaw processor(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
         const CodecTuning tuning = LoadCodecTuning();
-        ConfigureLibRawParams(processor, false, tuning);
-        processor.set_exifparser_handler(&ExifTagCallback, &outInfo.metadata);
+        auto processor = CreateConfiguredLibRaw(false, tuning);
+        if (!processor)
+            return E_OUTOFMEMORY;
 
-        int rc = processor.open_datastream(&datastream);
+        processor->set_exifparser_handler(&ExifTagCallback, &outInfo.metadata);
+
+        int rc = processor->open_datastream(&datastream);
         if (rc != LIBRAW_SUCCESS)
             return MapLibRawError(rc);
 
-        rc = processor.adjust_sizes_info_only();
+        rc = processor->adjust_sizes_info_only();
         if (rc != LIBRAW_SUCCESS)
             return MapLibRawError(rc);
 
@@ -681,7 +698,7 @@ HRESULT LibRawProcessor::ReadHeader(IStream* stream, RawImageInfo& outInfo)
         int height = 0;
         int colors = 0;
         int bps = 0;
-        processor.get_mem_image_format(&width, &height, &colors, &bps);
+        processor->get_mem_image_format(&width, &height, &colors, &bps);
 
         if (width <= 0 || height <= 0)
             return WINCODEC_ERR_BADIMAGE;
@@ -693,11 +710,11 @@ HRESULT LibRawProcessor::ReadHeader(IStream* stream, RawImageInfo& outInfo)
         outInfo.outputBps = tuning.outputBps;
         outInfo.outputColorSpace = tuning.outputColorSpace;
         outInfo.fastEmbeddedThumb = tuning.fastEmbeddedThumb;
-        ExtractRawMetadata(processor, tuning, outInfo.metadata);
+        ExtractRawMetadata(*processor, tuning, outInfo.metadata);
 
         // Cache location of the largest embedded JPEG preview so GetPreview() and
         // FastEmbeddedThumb can decode directly from IStream without restarting LibRaw.
-        const auto& thumbs = processor.imgdata.thumbs_list;
+        const auto& thumbs = processor->imgdata.thumbs_list;
         const int thumbCount = (std::min)(thumbs.thumbcount, LIBRAW_THUMBNAIL_MAXCOUNT);
         uint32_t bestArea = 0;
         for (int i = 0; i < thumbCount; ++i)
@@ -714,7 +731,7 @@ HRESULT LibRawProcessor::ReadHeader(IStream* stream, RawImageInfo& outInfo)
                     outInfo.embeddedJpegLength = item.tlength;
                     outInfo.embeddedJpegFlip = (item.tflip != 0 && item.tflip != 0xFFFF)
                                                    ? static_cast<int>(item.tflip)
-                                                   : processor.imgdata.sizes.flip;
+                                                   : processor->imgdata.sizes.flip;
                 }
             }
         }
@@ -722,8 +739,14 @@ HRESULT LibRawProcessor::ReadHeader(IStream* stream, RawImageInfo& outInfo)
         outInfo.isValid = true;
         return S_OK;
     }
+    catch (const std::bad_alloc&)
+    {
+        outInfo = {};
+        return E_OUTOFMEMORY;
+    }
     catch (...)
     {
+        outInfo = {};
         return E_FAIL;
     }
 }
@@ -736,24 +759,40 @@ HRESULT LibRawProcessor::DecodeEmbeddedJpegFromStream(
     DecodedImageBGR& outImage)
 {
     outImage = {};
-    if (!stream || offset == 0 || length == 0 || length > 64u * 1024u * 1024u)
+    if (!stream || offset == 0 || length == 0 || length > 64u * 1024u * 1024u ||
+        offset > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()))
+    {
         return E_INVALIDARG;
+    }
 
-    StreamPositionGuard guard(stream);
+    try
+    {
+        StreamPositionGuard guard(stream);
 
-    LARGE_INTEGER li{};
-    li.QuadPart = static_cast<LONGLONG>(offset);
-    if (FAILED(stream->Seek(li, STREAM_SEEK_SET, nullptr)))
-        return WINCODEC_ERR_STREAMREAD;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(offset);
+        if (FAILED(stream->Seek(li, STREAM_SEEK_SET, nullptr)))
+            return WINCODEC_ERR_STREAMREAD;
 
-    std::vector<uint8_t> jpegBytes(length);
-    if (!ReadExactFromStream(stream, jpegBytes.data(), static_cast<ULONG>(length)))
-        return WINCODEC_ERR_STREAMREAD;
+        std::vector<uint8_t> jpegBytes(length);
+        if (!ReadExactFromStream(stream, jpegBytes.data(), static_cast<ULONG>(length)))
+            return WINCODEC_ERR_STREAMREAD;
 
-    if (!DecodeJpegBytesToImage(jpegBytes.data(), jpegBytes.size(), fallbackFlip, outImage))
-        return WINCODEC_ERR_BADIMAGE;
+        if (!DecodeJpegBytesToImage(jpegBytes.data(), jpegBytes.size(), fallbackFlip, outImage))
+            return WINCODEC_ERR_BADIMAGE;
 
-    return S_OK;
+        return S_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        outImage = {};
+        return E_OUTOFMEMORY;
+    }
+    catch (...)
+    {
+        outImage = {};
+        return E_FAIL;
+    }
 }
 
 HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, DecodedImageBGR& outImage)
@@ -772,11 +811,12 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
             return WINCODEC_ERR_STREAMREAD;
 
         const bool halfSize = (mode != CR3DecodeMode::FullRaw);
-        LibRaw processor(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
         const CodecTuning tuning = LoadCodecTuning();
-        ConfigureLibRawParams(processor, halfSize, tuning);
+        auto processor = CreateConfiguredLibRaw(halfSize, tuning);
+        if (!processor)
+            return E_OUTOFMEMORY;
 
-        int rc = processor.open_datastream(&datastream);
+        int rc = processor->open_datastream(&datastream);
         if (rc != LIBRAW_SUCCESS)
             return MapLibRawError(rc);
 
@@ -784,18 +824,18 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
                                  (mode == CR3DecodeMode::HalfSizeRaw && tuning.fastEmbeddedThumb);
         if (tryEmbedded)
         {
-            if (TryDecodeEmbeddedJpegThumb(processor, outImage))
+            if (TryDecodeEmbeddedJpegThumb(*processor, outImage))
             {
-                processor.recycle();
+                processor->recycle();
                 return S_OK;
             }
         }
 
-        rc = processor.unpack();
+        rc = processor->unpack();
         if (rc != LIBRAW_SUCCESS)
             return MapLibRawError(rc);
 
-        rc = processor.dcraw_process();
+        rc = processor->dcraw_process();
         if (rc != LIBRAW_SUCCESS)
             return MapLibRawError(rc);
 
@@ -803,7 +843,7 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
         int height = 0;
         int colors = 0;
         int bps = 0;
-        processor.get_mem_image_format(&width, &height, &colors, &bps);
+        processor->get_mem_image_format(&width, &height, &colors, &bps);
 
         if (width <= 0 || height <= 0 || (bps != 8 && bps != 16))
             return WINCODEC_ERR_BADIMAGE;
@@ -812,7 +852,13 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
         const uint32_t h = static_cast<uint32_t>(height);
         const uint32_t bytesPerChannel = (bps == 16) ? 2u : 1u;
         const uint32_t bpp = 3u * bytesPerChannel;
-        const uint32_t stride = w * bpp;
+        const uint64_t stride64 = static_cast<uint64_t>(w) * bpp;
+        if (stride64 == 0 || stride64 > static_cast<uint64_t>((std::numeric_limits<int>::max)()))
+            return WINCODEC_ERR_BADIMAGE;
+
+        const uint32_t stride = static_cast<uint32_t>(stride64);
+        if (static_cast<uint64_t>(h) > (std::numeric_limits<size_t>::max)() / stride)
+            return E_OUTOFMEMORY;
         const size_t totalBytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
 
         outImage.width = w;
@@ -824,13 +870,13 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
 
         if (colors == 3)
         {
-            rc = processor.copy_mem_image(outImage.pixels.data(), static_cast<int>(stride), 1 /* BGR */);
+            rc = processor->copy_mem_image(outImage.pixels.data(), static_cast<int>(stride), 1 /* BGR */);
             if (rc != LIBRAW_SUCCESS)
                 return MapLibRawError(rc);
         }
         else
         {
-            libraw_processed_image_t* img = processor.dcraw_make_mem_image(&rc);
+            libraw_processed_image_t* img = processor->dcraw_make_mem_image(&rc);
             if (!img)
                 return MapLibRawError(rc != LIBRAW_SUCCESS ? rc : LIBRAW_UNSPECIFIED_ERROR);
 
@@ -848,8 +894,13 @@ HRESULT LibRawProcessor::DecodeToImage(IStream* stream, CR3DecodeMode mode, Deco
                 return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         }
 
-        processor.recycle();
+        processor->recycle();
         return S_OK;
+    }
+    catch (const std::bad_alloc&)
+    {
+        outImage = {};
+        return E_OUTOFMEMORY;
     }
     catch (...)
     {

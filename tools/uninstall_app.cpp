@@ -3,7 +3,16 @@
 
 namespace
 {
-void RemoveDirectoryContentsOrSchedule(const std::wstring& dir)
+struct CleanupResult
+{
+    bool otherFilesScheduledForReboot = false;
+    std::wstring deferredSelfDir;
+};
+
+void RemoveDirectoryContentsOrSchedule(
+    const std::wstring& dir,
+    const std::wstring& selfExePath,
+    CleanupResult& result)
 {
     if (!cr3setup::DirExists(dir))
         return;
@@ -19,14 +28,19 @@ void RemoveDirectoryContentsOrSchedule(const std::wstring& dir)
             const std::wstring full = dir + L"\\" + ffd.cFileName;
             if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             {
-                RemoveDirectoryContentsOrSchedule(full);
+                RemoveDirectoryContentsOrSchedule(full, selfExePath, result);
             }
-            else
+            else if (!DeleteFileW(full.c_str()))
             {
-                if (!DeleteFileW(full.c_str()))
+                if (!selfExePath.empty() && _wcsicmp(full.c_str(), selfExePath.c_str()) == 0)
                 {
-                    MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    result.deferredSelfDir = dir;
                 }
+                else
+                {
+                    result.otherFilesScheduledForReboot = true;
+                }
+                MoveFileExW(full.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
             }
         } while (FindNextFileW(hFind, &ffd));
         FindClose(hFind);
@@ -76,12 +90,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     const std::wstring userDir = cr3setup::GetPerUserInstallDir();
     const std::wstring hklmDll = cr3setup::ReadRegisteredDllPath(HKEY_LOCAL_MACHINE);
     const std::wstring hkcuDll = cr3setup::ReadRegisteredDllPath(HKEY_CURRENT_USER);
-    const bool hasSystemInstall = !hklmDll.empty() || cr3setup::DirExists(adminDir);
+    const bool hasSystemInstall =
+        !hklmDll.empty() ||
+        cr3setup::DirExists(adminDir) ||
+        cr3setup::RegKeyExists(HKEY_LOCAL_MACHINE, cr3setup::kUninstallSubKey) ||
+        cr3setup::RegKeyExists(HKEY_LOCAL_MACHINE, cr3setup::kLegacyInnoUninstallSubKey);
+
+    const std::wstring selfPath = cr3setup::GetExecutablePath();
 
     if (hasSystemInstall && !cr3setup::IsProcessElevated())
     {
-        wchar_t selfPath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        if (selfPath.empty())
+        {
+            CoUninitialize();
+            return 1;
+        }
         DWORD elevExit = 0;
         if (!cr3setup::RunShellProcessWait(selfPath, quiet ? L"/quiet" : L"", true, elevExit))
         {
@@ -104,8 +127,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 
     const std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kClsidCR3WICDecoderStr;
     const std::wstring instanceKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kWicBitmapDecodersCategoryStr + L"\\Instance\\" + kClsidCR3WICDecoderStr;
-    wchar_t sysDir[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, MAX_PATH);
+    const std::wstring sysDir = cr3setup::GetSystemDirectoryPath();
+    CleanupResult cleanup;
 
     auto unregisterScope = [&](HKEY root, const std::wstring& registeredDll, const std::wstring& folder, bool perUser) {
         std::wstring dllPath = registeredDll;
@@ -125,7 +148,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         RegDeleteTreeW(root, instanceKey.c_str());
         RegDeleteTreeW(root, clsidKey.c_str());
         cr3setup::UnregisterUninstallEntry(root);
-        RemoveDirectoryContentsOrSchedule(folder);
+        RemoveDirectoryContentsOrSchedule(folder, selfPath, cleanup);
     };
 
     unregisterScope(HKEY_CURRENT_USER, hkcuDll, userDir, true);
@@ -136,12 +159,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
-    const bool scheduled = cr3setup::DirExists(userDir) || (cr3setup::IsProcessElevated() && cr3setup::DirExists(adminDir));
     if (!quiet)
     {
         MessageBoxW(
             nullptr,
-            scheduled
+            cleanup.otherFilesScheduledForReboot
                 ? cr3setup::L(
                       L"Canon CR3 WIC RAW Codec has been unregistered.\n"
                       L"Some in-use DLL files are scheduled for automatic removal on the next Windows restart.",
