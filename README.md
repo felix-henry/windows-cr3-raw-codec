@@ -59,11 +59,11 @@ Supports **all Canon `.CR3` cameras** supported by LibRaw, including:
 
 <div align="center">
 
-[![Website](https://img.shields.io/badge/Website-felixhenry.de-111827?style=for-the-badge&labelColor=1f2937&color=0284c7)](https://felixhenry.de)
+[![Website](https://img.shields.io/badge/Website-felixhenry.de-111827?style=for-the-badge&labelColor=1f2937&color=0284c7)](https://felixhenry.de/projekte/windows-cr3-raw-codec)
 [![Latest Release](https://img.shields.io/badge/Download-Latest%20Release-16a34a?style=for-the-badge)](https://github.com/felix-henry/windows-cr3-raw-codec/releases/latest)
 [![Wiki](https://img.shields.io/badge/Docs-Wiki-6366f1?style=for-the-badge)](https://github.com/felix-henry/windows-cr3-raw-codec/wiki)
 
-**Built for Canon photographers on Windows 10 / 11** · **[felixhenry.de](https://felixhenry.de)**
+**Built for Canon photographers on Windows 10 / 11** · **[felixhenry.de](https://felixhenry.de/projekte/windows-cr3-raw-codec)**
 
 [![Build and Release Windows (x64 & ARM64)](https://github.com/felix-henry/windows-cr3-raw-codec/actions/workflows/build-release.yml/badge.svg)](https://github.com/felix-henry/windows-cr3-raw-codec/actions/workflows/build-release.yml)
 
