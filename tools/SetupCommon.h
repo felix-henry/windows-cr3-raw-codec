@@ -17,6 +17,8 @@
 namespace cr3setup
 {
 inline constexpr wchar_t kAppTitle[] = L"Canon CR3 WIC RAW Codec";
+inline constexpr wchar_t kAppFolderName[] = L"CR3WICCodec";
+inline constexpr wchar_t kMainDllName[] = L"CR3WICCodec.dll";
 
 inline bool IsGermanUI()
 {
@@ -82,11 +84,11 @@ inline std::wstring GetProgramFilesInstallDir()
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &rawPath)) && rawPath)
     {
-        std::wstring result = std::wstring(rawPath) + L"\\CR3WICCodec";
+        std::wstring result = std::wstring(rawPath) + L"\\" + kAppFolderName;
         CoTaskMemFree(rawPath);
         return result;
     }
-    return L"C:\\Program Files\\CR3WICCodec";
+    return std::wstring(L"C:\\Program Files\\") + kAppFolderName;
 }
 
 inline std::wstring GetPerUserInstallDir()
@@ -94,11 +96,11 @@ inline std::wstring GetPerUserInstallDir()
     PWSTR rawPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &rawPath)) && rawPath)
     {
-        std::wstring result = std::wstring(rawPath) + L"\\Programs\\CR3WICCodec";
+        std::wstring result = std::wstring(rawPath) + L"\\Programs\\" + kAppFolderName;
         CoTaskMemFree(rawPath);
         return result;
     }
-    return L"CR3WICCodec";
+    return kAppFolderName;
 }
 
 inline int EnsureDirRecursive(const std::wstring& path)
@@ -272,6 +274,23 @@ inline bool RegKeyExists(HKEY root, const std::wstring& subKey)
 
 inline constexpr wchar_t kUninstallSubKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CR3WICCodec";
 inline constexpr wchar_t kLegacyInnoUninstallSubKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{D7E4A3B1-5C8F-4A9E-9B2D-6F1A8E3C4D50}_is1";
+
+inline void UnregisterCr3WicScope(HKEY root, const std::wstring& sysDir, const std::wstring& registeredDll, bool perUser)
+{
+    if (!registeredDll.empty() && FileExists(registeredDll))
+    {
+        const std::wstring regCmd = std::wstring(L"\"") + sysDir + L"\\regsvr32.exe\" /u /s" +
+            (perUser ? L" /n /i:user" : L"") + L" \"" + registeredDll + L"\"";
+        DWORD unused = 0;
+        RunProcessSilent(regCmd, unused);
+    }
+
+    const std::wstring instanceKey =
+        std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kWicBitmapDecodersCategoryStr + L"\\Instance\\" + kClsidCR3WICDecoderStr;
+    const std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kClsidCR3WICDecoderStr;
+    RegDeleteTreeW(root, instanceKey.c_str());
+    RegDeleteTreeW(root, clsidKey.c_str());
+}
 
 inline void UnregisterUninstallEntry(HKEY regRoot)
 {

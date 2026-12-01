@@ -1,6 +1,8 @@
 #pragma once
 
 #include "SetupCommon.h"
+#include "SetupUi.h"
+#include "UninstallCore.h"
 #include "../src/Version.h"
 #include <urlmon.h>
 
@@ -156,9 +158,7 @@ inline bool EnsureVCRedistReady(bool needElevation, bool quiet)
                 kAppTitle,
                 MB_YESNO | MB_ICONERROR);
             if (openBrowser == IDYES)
-            {
                 ShellExecuteW(nullptr, L"open", kVcDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
-            }
         }
         return false;
     }
@@ -211,17 +211,8 @@ inline void RegisterUninstallEntry(HKEY regRoot, const std::wstring& targetDir, 
 
 inline void CleanupShadowingUserRegistration(const std::wstring& sysDir)
 {
-    const std::wstring clsidKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kClsidCR3WICDecoderStr;
-    const std::wstring instanceKey = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + kWicBitmapDecodersCategoryStr + L"\\Instance\\" + kClsidCR3WICDecoderStr;
     const std::wstring userDll = ReadRegisteredDllPath(HKEY_CURRENT_USER);
-    if (!userDll.empty() && FileExists(userDll))
-    {
-        const std::wstring unregCmd = L"\"" + sysDir + L"\\regsvr32.exe\" /u /s /n /i:user \"" + userDll + L"\"";
-        DWORD unused = 0;
-        RunProcessSilent(unregCmd, unused);
-    }
-    RegDeleteTreeW(HKEY_CURRENT_USER, instanceKey.c_str());
-    RegDeleteTreeW(HKEY_CURRENT_USER, clsidKey.c_str());
+    UnregisterCr3WicScope(HKEY_CURRENT_USER, sysDir, userDll, true);
     UnregisterUninstallEntry(HKEY_CURRENT_USER);
 
     const std::wstring userDir = GetPerUserInstallDir();
@@ -230,6 +221,19 @@ inline void CleanupShadowingUserRegistration(const std::wstring& sysDir)
         CleanInstallDirectoryLockSafe(userDir);
         RemoveDirectoryW(userDir.c_str());
     }
+}
+
+inline std::wstring BuildInstallSuccessSummary(const std::wstring& targetDir)
+{
+    return std::wstring(L(
+               L"Install path:\n",
+               L"Installationspfad:\n")) +
+           targetDir +
+           L(
+               L"\n\n.CR3 files in Windows Explorer will now render via LibRaw (14-bit RAW) with EXIF/GPS details.\n\n"
+               L"Tip: If old cached thumbnails remain visible, clear them via Windows Disk Cleanup (cleanmgr.exe -> Thumbnails).",
+               L"\n\n.CR3-Dateien werden im Windows Explorer nun über LibRaw (14-Bit RAW) samt EXIF-/GPS-Daten gerendert.\n\n"
+               L"Tipp: Falls alte gecachte Thumbnails sichtbar bleiben, können Sie diese über die Windows-Datenträgerbereinigung (cleanmgr.exe -> Miniaturansichten) leeren.");
 }
 
 inline bool FinalizeCodecInstall(
@@ -248,7 +252,7 @@ inline bool FinalizeCodecInstall(
         CleanupShadowingUserRegistration(sysDir);
     }
 
-    const std::wstring targetDll = targetDir + L"\\CR3WICCodec.dll";
+    const std::wstring targetDll = targetDir + L"\\" + kMainDllName;
     const std::wstring regCmd = isAdmin
         ? (L"\"" + sysDir + L"\\regsvr32.exe\" /s \"" + targetDll + L"\"")
         : (L"\"" + sysDir + L"\\regsvr32.exe\" /s /n /i:user \"" + targetDll + L"\"");
@@ -286,25 +290,320 @@ inline bool FinalizeCodecInstall(
     }
 
     RegisterUninstallEntry(regRoot, targetDir, totalBytes);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     if (!quiet)
     {
         const std::wstring successMsg =
             std::wstring(L(
-                L"Canon CR3 WIC RAW Codec has been installed successfully!\n\nInstall path:\n",
-                L"Canon CR3 WIC RAW Codec wurde erfolgreich installiert!\n\nInstallationspfad:\n")) +
-            targetDir +
-            L(
-                L"\n\n.CR3 files in Windows Explorer will now render via LibRaw (14-bit RAW).\n\n"
-                L"Tip: If old cached thumbnails remain visible, clear them via "
-                L"Windows Disk Cleanup (cleanmgr.exe -> Thumbnails).",
-                L"\n\n.CR3-Dateien werden im Windows Explorer nun über LibRaw (14-Bit RAW) gerendert.\n\n"
-                L"Tipp: Falls alte gecachte Thumbnails noch sichtbar sind, können Sie diese über "
-                L"die Windows-Datenträgerbereinigung (cleanmgr.exe -> Miniaturansichten) leeren.");
+                L"Canon CR3 WIC RAW Codec has been installed successfully!\n\n",
+                L"Canon CR3 WIC RAW Codec wurde erfolgreich installiert!\n\n")) +
+            BuildInstallSuccessSummary(targetDir);
 
         MessageBoxW(nullptr, successMsg.c_str(), kAppTitle, MB_OK | MB_ICONINFORMATION);
     }
 
     return true;
+}
+
+struct InstallCliOptions
+{
+    bool forceAllUsers = false;
+    bool forceCurrentUser = false;
+    bool quiet = false;
+    bool autoStart = false;
+    bool uninstallMode = false;
+};
+
+inline InstallCliOptions ParseInstallCliOptions()
+{
+    InstallCliOptions opts;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc))
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            if (_wcsicmp(argv[i], L"--allusers") == 0 || _wcsicmp(argv[i], L"/ALLUSERS") == 0)
+                opts.forceAllUsers = true;
+            else if (_wcsicmp(argv[i], L"--currentuser") == 0 || _wcsicmp(argv[i], L"/CURRENTUSER") == 0)
+                opts.forceCurrentUser = true;
+            else if (_wcsicmp(argv[i], L"/SILENT") == 0 || _wcsicmp(argv[i], L"/VERYSILENT") == 0 ||
+                     _wcsicmp(argv[i], L"/quiet") == 0 || _wcsicmp(argv[i], L"--quiet") == 0)
+                opts.quiet = true;
+            else if (_wcsicmp(argv[i], L"--auto-install") == 0 || _wcsicmp(argv[i], L"--auto-uninstall") == 0)
+                opts.autoStart = true;
+            else if (_wcsicmp(argv[i], L"--uninstall") == 0 || _wcsicmp(argv[i], L"/UNINSTALL") == 0)
+                opts.uninstallMode = true;
+        }
+        LocalFree(argv);
+    }
+    return opts;
+}
+
+inline int RunCodecSetupApp(
+    HINSTANCE hInstance,
+    const std::function<bool(std::wstring& outError)>& precheckFn,
+    const std::function<bool(
+        const std::wstring& targetDir,
+        const ProgressReporter* progress,
+        uint64_t& outWrittenBytes,
+        std::wstring& outError)>& stageFilesFn,
+    const std::function<void(const std::wstring&)>& onQuietErrorFn = {})
+{
+    const InstallCliOptions opts = ParseInstallCliOptions();
+    if (!CheckHostArchitecture(opts.quiet))
+    {
+        if (opts.quiet && onQuietErrorFn)
+            onQuietErrorFn(L"Host CPU architecture mismatch.");
+        return 1;
+    }
+
+    const bool currentlyElevated = IsProcessElevated();
+    const InstalledScopesInfo installed = DetectInstalledScopes();
+    const std::wstring& adminDir = installed.adminDir;
+    const std::wstring& userDir = installed.userDir;
+    const std::wstring selfPath = GetExecutablePath();
+
+    auto relaunchElevated = [&](bool quietFlag, bool allUsersFlag, bool autoRun, bool uninstallFlag) -> int {
+        if (selfPath.empty())
+        {
+            if (quietFlag && onQuietErrorFn)
+                onQuietErrorFn(L"Could not resolve installer executable path for elevation.");
+            return 1;
+        }
+        std::wstring args;
+        if (uninstallFlag)
+            args += L"--uninstall";
+        if (allUsersFlag)
+        {
+            if (!args.empty())
+                args += L" ";
+            args += L"--allusers";
+        }
+        if (quietFlag)
+        {
+            if (!args.empty())
+                args += L" ";
+            args += L"/quiet";
+        }
+        if (autoRun)
+        {
+            if (!args.empty())
+                args += L" ";
+            args += uninstallFlag ? L"--auto-uninstall" : L"--auto-install";
+        }
+
+        DWORD elevExit = 1;
+        const bool ok = RunShellProcessWait(selfPath, args, true, elevExit);
+        if (!ok && quietFlag && onQuietErrorFn)
+            onQuietErrorFn(L"Administrator elevation failed or was declined.");
+        return ok ? static_cast<int>(elevExit) : 1;
+    };
+
+    if (opts.quiet)
+    {
+        if (opts.uninstallMode)
+        {
+            const bool wantAllUsers = !opts.forceCurrentUser && (opts.forceAllUsers || installed.hasSystemInstall);
+            if (wantAllUsers && !currentlyElevated)
+                return relaunchElevated(true, true, false, true);
+            bool ok = false;
+            std::wstring unusedTitle;
+            std::wstring unusedBody;
+            RunCodecUninstallWork(installed, wantAllUsers, selfPath, nullptr, ok, unusedTitle, unusedBody);
+            return ok ? 0 : 1;
+        }
+
+        std::wstring precheckErr;
+        if (precheckFn && !precheckFn(precheckErr))
+        {
+            if (onQuietErrorFn)
+                onQuietErrorFn(precheckErr);
+            return 1;
+        }
+
+        const bool installAllUsers =
+            opts.forceAllUsers ? true : (opts.forceCurrentUser ? false : currentlyElevated);
+        if (installAllUsers && !currentlyElevated)
+            return relaunchElevated(true, true, false, false);
+
+        if (!EnsureVCRedistReady(!currentlyElevated, true))
+        {
+            if (onQuietErrorFn)
+                onQuietErrorFn(L"Required Microsoft Visual C++ Redistributable could not be installed.");
+            return 1;
+        }
+
+        const std::wstring targetDir = installAllUsers ? adminDir : userDir;
+        const int dirRes = EnsureDirRecursive(targetDir);
+        if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS)
+        {
+            if (onQuietErrorFn)
+                onQuietErrorFn(std::wstring(L"Could not create installation directory: ") + targetDir);
+            return 1;
+        }
+
+        uint64_t writtenBytes = 0;
+        std::wstring stageErr;
+        if (!stageFilesFn(targetDir, nullptr, writtenBytes, stageErr))
+        {
+            if (onQuietErrorFn)
+                onQuietErrorFn(stageErr.empty() ? L"Staging installer files failed." : stageErr);
+            return 1;
+        }
+
+        std::wstring finalizeErr;
+        const bool done = FinalizeCodecInstall(targetDir, installAllUsers, true, writtenBytes, &finalizeErr);
+        if (!done && onQuietErrorFn)
+            onQuietErrorFn(finalizeErr.empty() ? L"FinalizeCodecInstall returned false." : finalizeErr);
+        return done ? 0 : 1;
+    }
+
+    if (!opts.uninstallMode)
+    {
+        std::wstring precheckErr;
+        if (precheckFn && !precheckFn(precheckErr))
+        {
+            MessageBoxW(nullptr, precheckErr.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    if (opts.forceAllUsers && !currentlyElevated)
+        return relaunchElevated(false, true, true, opts.uninstallMode);
+
+    bool initialAllUsers = currentlyElevated;
+    if (opts.forceAllUsers)
+        initialAllUsers = true;
+    else if (opts.forceCurrentUser)
+        initialAllUsers = false;
+    else if (opts.uninstallMode)
+        initialAllUsers = installed.hasSystemInstall && (currentlyElevated || !installed.hasUserInstall);
+    else if (installed.hasSystemInstall && !installed.hasUserInstall)
+        initialAllUsers = true;
+    else if (installed.hasUserInstall && !installed.hasSystemInstall)
+        initialAllUsers = false;
+
+    SetupWizardParams params;
+    params.hInstance = hInstance;
+    params.currentlyElevated = currentlyElevated;
+    params.initialAllUsers = initialAllUsers;
+    params.autoStart = opts.autoStart;
+    params.startInUninstallMode = opts.uninstallMode;
+    params.hasUserInstall = installed.hasUserInstall;
+    params.hasSystemInstall = installed.hasSystemInstall;
+    params.installedBadgeText = BuildInstalledStatusSummary(installed);
+    params.userDir = userDir;
+    params.adminDir = adminDir;
+    params.uninstallScopeSummary = BuildUninstallScopeSummary(installed, opts.forceCurrentUser);
+    params.versionStr = CR3_VER_STR_W;
+    params.archStr = kArchLabel;
+    params.installNeedsElevationFn = [&](bool chosenAllUsers) {
+        return chosenAllUsers && !currentlyElevated;
+    };
+    params.installWorkerFn = [&](bool chosenAllUsers,
+                                 const ProgressReporter& progress,
+                                 bool& outSuccess,
+                                 std::wstring& outTitle,
+                                 std::wstring& outBody) {
+        progress.Report(
+            14,
+            L(
+                L"Checking Microsoft Visual C++ Runtime...",
+                L"Microsoft Visual C++ Runtime wird geprüft..."));
+        if (!IsVCRedistInstalled())
+        {
+            progress.Report(
+                24,
+                L(
+                    L"Downloading Microsoft Visual C++ Redistributable...",
+                    L"Microsoft Visual C++ Redistributable wird heruntergeladen..."));
+            if (!DownloadAndInstallVCRedist(!currentlyElevated))
+            {
+                outSuccess = false;
+                outTitle = L(
+                    L"Visual C++ Runtime missing",
+                    L"Visual C++ Runtime fehlt");
+                outBody = L(
+                    L"Microsoft Visual C++ 2015–2022 Redistributable could not be downloaded or installed automatically (offline or cancelled).\n\n"
+                    L"Please install VC++ Redistributable from Microsoft and run Setup again.",
+                    L"Microsoft Visual C++ 2015–2022 Redistributable konnte nicht automatisch heruntergeladen oder installiert werden (offline oder abgebrochen).\n\n"
+                    L"Bitte installieren Sie die VC++ Redistributable von Microsoft und starten Sie das Setup erneut.");
+                return;
+            }
+        }
+
+        const std::wstring targetDir = chosenAllUsers ? adminDir : userDir;
+        progress.Report(
+            36,
+            L(
+                L"Preparing installation directory...",
+                L"Installationsverzeichnis wird vorbereitet..."));
+        const int dirRes = EnsureDirRecursive(targetDir);
+        if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS)
+        {
+            outSuccess = false;
+            outTitle = L(L"Directory error", L"Verzeichnisfehler");
+            outBody = std::wstring(L(
+                          L"Could not create installation directory:\n",
+                          L"Installationsordner konnte nicht erstellt werden:\n")) +
+                      targetDir + L"\n\n" + FormatWin32Error(static_cast<DWORD>(dirRes));
+            return;
+        }
+
+        uint64_t writtenBytes = 0;
+        std::wstring stageErr;
+        if (!stageFilesFn(targetDir, &progress, writtenBytes, stageErr))
+        {
+            outSuccess = false;
+            outTitle = L(L"Installation failed", L"Installation fehlgeschlagen");
+            outBody = stageErr.empty()
+                ? L(L"Could not copy or extract codec binaries.", L"Codec-Dateien konnten nicht kopiert oder entpackt werden.")
+                : stageErr;
+            return;
+        }
+
+        progress.Report(
+            86,
+            L(
+                L"Registering Windows WIC decoder...",
+                L"Windows-WIC-Decoder wird registriert..."));
+        std::wstring finalizeErr;
+        if (!FinalizeCodecInstall(targetDir, chosenAllUsers, true, writtenBytes, &finalizeErr))
+        {
+            outSuccess = false;
+            outTitle = L(L"WIC registration failed", L"WIC-Registrierung fehlgeschlagen");
+            outBody = finalizeErr;
+            return;
+        }
+
+        progress.Report(100, L(L"Completed", L"Abgeschlossen"));
+        outSuccess = true;
+        outTitle = L(
+            L"Canon CR3 WIC Codec installed",
+            L"Canon CR3 WIC Codec installiert");
+        outBody = BuildInstallSuccessSummary(targetDir);
+    };
+    params.uninstallNeedsElevationFn = [&](bool removeAllUsers) {
+        if (opts.forceCurrentUser || !removeAllUsers)
+            return false;
+        return installed.hasSystemInstall && !currentlyElevated;
+    };
+    params.uninstallWorkerFn = [&](bool removeAllUsers,
+                                   const ProgressReporter& progress,
+                                   bool& outSuccess,
+                                   std::wstring& outTitle,
+                                   std::wstring& outBody) {
+        RunCodecUninstallWork(
+            installed, removeAllUsers && !opts.forceCurrentUser, selfPath, &progress, outSuccess, outTitle, outBody);
+    };
+
+    SetupUiResult uiChoice;
+    const int exitCode = RunSetupWizardWindow(params, uiChoice);
+
+    if (uiChoice.accepted)
+        return relaunchElevated(false, uiChoice.allUsers, true, uiChoice.forUninstall);
+
+    return exitCode;
 }
 } // namespace cr3setup

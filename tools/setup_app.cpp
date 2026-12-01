@@ -1,7 +1,4 @@
-#pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-
 #include "InstallCore.h"
-#include <commctrl.h>
 #include <compressapi.h>
 #include <cstdio>
 #include <cstring>
@@ -32,9 +29,6 @@ void ReportQuietError(const std::wstring& msg)
         WriteFile(hErr, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     }
 }
-inline constexpr int kBtnPerUser = 101;
-inline constexpr int kBtnAllUsers = 102;
-inline constexpr int kBtnElevationNeededId = kBtnAllUsers;
 
 uint32_t ReadU32(const BYTE* p)
 {
@@ -48,76 +42,6 @@ uint64_t ReadU64(const BYTE* p)
     uint64_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
-}
-
-HRESULT CALLBACK ModeDialogCallback(HWND hwnd, UINT msg, WPARAM, LPARAM, LONG_PTR lpRefData)
-{
-    if (msg == TDN_CREATED && lpRefData == 1)
-    {
-        SendMessageW(hwnd, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE, kBtnElevationNeededId, TRUE);
-    }
-    return S_OK;
-}
-
-enum class InstallModeChoice
-{
-    Cancel,
-    PerUser,
-    AllUsers
-};
-
-InstallModeChoice PromptInstallMode(HINSTANCE hInstance, bool currentlyElevated, const std::wstring& userDir, const std::wstring& adminDir)
-{
-    const std::wstring title = std::wstring(cr3setup::kAppTitle) + L" v" + CR3_VER_STR_W + L" – Setup";
-    const std::wstring perUserText = std::wstring(cr3setup::L(
-        L"Install for me only (no administrator rights)\n",
-        L"Nur für mich installieren (ohne Administratorrechte)\n")) + userDir;
-    const std::wstring allUsersText = std::wstring(cr3setup::L(
-        L"Install for all users (administrator)\n",
-        L"Für alle Benutzer installieren (Administratorrechte)\n")) + adminDir;
-
-    TASKDIALOG_BUTTON buttons[2]{};
-    if (currentlyElevated)
-    {
-        buttons[0] = {kBtnAllUsers, allUsersText.c_str()};
-        buttons[1] = {kBtnPerUser, perUserText.c_str()};
-    }
-    else
-    {
-        buttons[0] = {kBtnPerUser, perUserText.c_str()};
-        buttons[1] = {kBtnAllUsers, allUsersText.c_str()};
-    }
-
-    TASKDIALOGCONFIG cfg{};
-    cfg.cbSize = sizeof(cfg);
-    cfg.hInstance = hInstance;
-    cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
-    cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-    cfg.pszWindowTitle = title.c_str();
-    cfg.pszMainIcon = MAKEINTRESOURCEW(1);
-    cfg.pszMainInstruction = cr3setup::L(
-        L"Install Canon CR3 WIC RAW Codec",
-        L"Canon CR3 WIC RAW Codec installieren");
-    cfg.pszContent = cr3setup::L(
-        L"Renders .CR3 RAW photos in Windows Explorer with true 14-bit colors and EXIF/GPS metadata. "
-        L"Existing installations in the chosen folder are updated automatically.",
-        L"Stellt .CR3-RAW-Fotos im Windows Explorer in echten 14-Bit-Farben samt EXIF-/GPS-Daten dar. "
-        L"Bestehende Installationen im gewählten Ordner werden automatisch aktualisiert.");
-    cfg.cButtons = 2;
-    cfg.pButtons = buttons;
-    cfg.nDefaultButton = currentlyElevated ? kBtnAllUsers : kBtnPerUser;
-    cfg.pfCallback = ModeDialogCallback;
-    cfg.lpCallbackData = currentlyElevated ? 0 : 1;
-
-    int selectedButton = 0;
-    const HRESULT hr = TaskDialogIndirect(&cfg, &selectedButton, nullptr, nullptr);
-    if (FAILED(hr) || selectedButton == IDCANCEL)
-        return InstallModeChoice::Cancel;
-    if (selectedButton == kBtnAllUsers)
-        return InstallModeChoice::AllUsers;
-    if (selectedButton == kBtnPerUser)
-        return InstallModeChoice::PerUser;
-    return InstallModeChoice::Cancel;
 }
 
 bool IsSafeRelativePayloadPath(const std::wstring& relPath)
@@ -139,7 +63,12 @@ bool IsSafeRelativePayloadPath(const std::wstring& relPath)
     return true;
 }
 
-bool ExtractEmbeddedPayload(HINSTANCE hInstance, const std::wstring& targetDir, uint64_t& outWrittenBytes, std::wstring& outErrMsg)
+bool ExtractEmbeddedPayload(
+    HINSTANCE hInstance,
+    const std::wstring& targetDir,
+    const cr3setup::ProgressReporter* progress,
+    uint64_t& outWrittenBytes,
+    std::wstring& outErrMsg)
 {
     HRSRC resInfo = FindResourceW(hInstance, MAKEINTRESOURCEW(101), RT_RCDATA);
     if (!resInfo)
@@ -234,9 +163,7 @@ bool ExtractEmbeddedPayload(HINSTANCE hInstance, const std::wstring& targetDir, 
         const std::wstring dstPath = targetDir + L"\\" + relPath;
         const size_t lastSlash = dstPath.find_last_of(L"\\/");
         if (lastSlash != std::wstring::npos)
-        {
             cr3setup::EnsureDirRecursive(dstPath.substr(0, lastSlash));
-        }
 
         DWORD writeErr = ERROR_SUCCESS;
         if (!cr3setup::WriteBytesLockSafe(rawBuf.data() + pos, dataSize, dstPath, writeErr))
@@ -258,6 +185,13 @@ bool ExtractEmbeddedPayload(HINSTANCE hInstance, const std::wstring& targetDir, 
 
         outWrittenBytes += dataSize;
         pos += dataSize;
+        if (progress && fileCount > 0)
+        {
+            const int pct = 44 + static_cast<int>(((i + 1) * 38u) / fileCount);
+            progress->Report(
+                pct,
+                std::wstring(cr3setup::L(L"Extracting ", L"Entpacke ")) + relPath + L"...");
+        }
     }
 
     return true;
@@ -268,143 +202,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
-    InitCommonControlsEx(&icc);
+    const std::wstring selfPath = cr3setup::GetExecutablePath();
+    const int exitCode = cr3setup::RunCodecSetupApp(
+        hInstance,
+        {},
+        [&](const std::wstring& targetDir,
+            const cr3setup::ProgressReporter* progress,
+            uint64_t& outWrittenBytes,
+            std::wstring& outErr) {
+            if (progress)
+                progress->Report(40, cr3setup::L(L"Cleaning target folder...", L"Zielordner wird bereinigt..."));
+            cr3setup::CleanInstallDirectoryLockSafe(targetDir, selfPath);
+            return ExtractEmbeddedPayload(hInstance, targetDir, progress, outWrittenBytes, outErr);
+        },
+        ReportQuietError);
 
-    bool forceAllUsers = false;
-    bool forceCurrentUser = false;
-    bool quiet = false;
-
-    int argc = 0;
-    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc))
-    {
-        for (int i = 1; i < argc; ++i)
-        {
-            if (_wcsicmp(argv[i], L"--allusers") == 0 || _wcsicmp(argv[i], L"/ALLUSERS") == 0)
-                forceAllUsers = true;
-            else if (_wcsicmp(argv[i], L"--currentuser") == 0 || _wcsicmp(argv[i], L"/CURRENTUSER") == 0)
-                forceCurrentUser = true;
-            else if (_wcsicmp(argv[i], L"/SILENT") == 0 || _wcsicmp(argv[i], L"/VERYSILENT") == 0 ||
-                     _wcsicmp(argv[i], L"/quiet") == 0 || _wcsicmp(argv[i], L"--quiet") == 0)
-                quiet = true;
-        }
-        LocalFree(argv);
-    }
-
-    if (!cr3setup::CheckHostArchitecture(quiet))
-    {
-        CoUninitialize();
-        return 1;
-    }
-
-    const bool currentlyElevated = cr3setup::IsProcessElevated();
-    const std::wstring adminDir = cr3setup::GetProgramFilesInstallDir();
-    const std::wstring userDir = cr3setup::GetPerUserInstallDir();
-
-    bool installAllUsers = false;
-    if (forceAllUsers)
-    {
-        if (!currentlyElevated)
-        {
-            const std::wstring selfPath = cr3setup::GetExecutablePath();
-            if (selfPath.empty())
-            {
-                CoUninitialize();
-                return 1;
-            }
-            std::wstring params = L"--allusers";
-            if (quiet)
-                params += L" /quiet";
-            DWORD elevExit = 1;
-            const bool ok = cr3setup::RunShellProcessWait(selfPath, params, true, elevExit);
-            CoUninitialize();
-            return ok ? static_cast<int>(elevExit) : 1;
-        }
-        installAllUsers = true;
-    }
-    else if (forceCurrentUser)
-    {
-        installAllUsers = false;
-    }
-    else if (quiet)
-    {
-        installAllUsers = currentlyElevated;
-    }
-    else
-    {
-        const InstallModeChoice mode = PromptInstallMode(hInstance, currentlyElevated, userDir, adminDir);
-        if (mode == InstallModeChoice::Cancel)
-        {
-            CoUninitialize();
-            return 0;
-        }
-        if (mode == InstallModeChoice::AllUsers)
-        {
-            if (!currentlyElevated)
-            {
-                const std::wstring selfPath = cr3setup::GetExecutablePath();
-                if (selfPath.empty())
-                {
-                    CoUninitialize();
-                    return 1;
-                }
-                DWORD elevExit = 1;
-                const bool ok = cr3setup::RunShellProcessWait(selfPath, L"--allusers", true, elevExit);
-                CoUninitialize();
-                return ok ? static_cast<int>(elevExit) : 1;
-            }
-            installAllUsers = true;
-        }
-    }
-
-    if (!cr3setup::EnsureVCRedistReady(!currentlyElevated, quiet))
-    {
-        if (quiet)
-            ReportQuietError(L"Required Microsoft Visual C++ Redistributable could not be installed.");
-        CoUninitialize();
-        return 1;
-    }
-
-    const std::wstring targetDir = installAllUsers ? adminDir : userDir;
-    const int dirRes = cr3setup::EnsureDirRecursive(targetDir);
-    if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS)
-    {
-        const std::wstring msg = std::wstring(cr3setup::L(
-            L"Could not create installation directory:\n",
-            L"Installationsordner konnte nicht erstellt werden:\n")) +
-            targetDir + L"\n\n" + cr3setup::FormatWin32Error(static_cast<DWORD>(dirRes));
-        if (!quiet)
-            MessageBoxW(nullptr, msg.c_str(), cr3setup::kAppTitle, MB_OK | MB_ICONERROR);
-        else
-            ReportQuietError(msg);
-        CoUninitialize();
-        return 1;
-    }
-
-    cr3setup::CleanInstallDirectoryLockSafe(targetDir, cr3setup::GetExecutablePath());
-
-    uint64_t writtenBytes = 0;
-    std::wstring extractErr;
-    if (!ExtractEmbeddedPayload(hInstance, targetDir, writtenBytes, extractErr))
-    {
-        if (!quiet)
-        {
-            MessageBoxW(nullptr, extractErr.c_str(), cr3setup::kAppTitle, MB_OK | MB_ICONERROR);
-        }
-        else
-        {
-            ReportQuietError(extractErr);
-        }
-        CoUninitialize();
-        return 1;
-    }
-
-    std::wstring finalizeErr;
-    const bool done = cr3setup::FinalizeCodecInstall(targetDir, installAllUsers, quiet, writtenBytes, &finalizeErr);
-    if (!done && quiet)
-    {
-        ReportQuietError(finalizeErr.empty() ? L"FinalizeCodecInstall returned false." : finalizeErr);
-    }
     CoUninitialize();
-    return done ? 0 : 1;
+    return exitCode;
 }

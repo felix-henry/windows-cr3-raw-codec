@@ -3,6 +3,21 @@
 All notable technical changes to **Canon CR3 Native WIC Codec** are documented in this file.  
 For short, plain-English release notes used automatically on GitHub Releases (`v*`), see [RELEASES.md](RELEASES.md).
 
+## v1.6.1
+
+UI & maintenance workflow update replacing the previous Win32 `TaskDialog` / `MessageBox` dialogs in `Setup.exe`, `Install.exe`, and `Uninstall.exe` with a unified hardware-accelerated Direct2D / DirectWrite wizard featuring maintenance mode, scope detection, and live progress feedback.
+
+### What's New in v1.6.1
+
+- **Modern Native Setup & Uninstall Wizard (`tools/SetupUi.cpp`, `tools/SetupUi.h`)**
+  - Replaced legacy `TaskDialog` and popup `MessageBox` flows across `Setup.exe`, `Install.exe`, and `Uninstall.exe` with a unified DPI-aware (`PER_MONITOR_AWARE_V2`) Windows 11 dark-themed Direct2D / DirectWrite window (`DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded corners, double-buffered rendering).
+  - Features interactive scope cards (*Install for me only* vs. *Install for all users* with native UAC shield icon), a compact included-integration summary card, live progress bar (`ProgressReporter`), and a result page with a direct **`Open Disk Cleanup` (`cleanmgr.exe`)** shortcut after installation.
+- **Maintenance Mode & Unified Core (`tools/InstallCore.h`, `tools/UninstallCore.h`, `tools/SetupCommon.h`)**
+  - Added automatic detection of existing per-user (`HKCU`), machine-wide (`HKLM`), and legacy Inno Setup installations (`DetectInstalledScopes`), displaying installed status/version, switching the action button to **Repair / Update**, and offering an in-place **Uninstall** transition directly in Setup.
+  - Refactored uninstallation into `tools/UninstallCore.h` with `UnregisterCr3WicScope` in `tools/SetupCommon.h` and per-user vs. all-users selection when both scopes exist (`Uninstall.exe` and `Setup.exe --uninstall`), plus `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)` on install completion and preserved CLI flags (`/quiet`, `--allusers`, `--currentuser`, `--uninstall`, `--auto-install`, `--auto-uninstall`).
+
+**Full Changelog:** [`v1.6.0...v1.6.1`](https://github.com/felix-henry/windows-cr3-raw-codec/compare/v1.6.0...v1.6.1)
+
 ## v1.6.0
 
 Major stability, Explorer-crash fix, and installer hardening release eliminating the critical Windows Explorer `STATUS_STACK_OVERFLOW` crash (`0xc00000fd`) on `RTWorkQ.dll` / `PhotoMetadataHandler.dll` threads and auditing every COM, stream, metadata, installer, and updater path.

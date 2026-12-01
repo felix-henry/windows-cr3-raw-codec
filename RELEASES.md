@@ -3,6 +3,17 @@
 Short, easy-to-read release descriptions used by GitHub Releases when a new version tag (`v*`) is pushed.  
 For full technical details, see [CHANGELOG.md](CHANGELOG.md).
 
+## v1.6.1
+
+User interface and installer update bringing a modern native dark-mode wizard to `Setup.exe`, `Install.exe`, and `Uninstall.exe`.
+
+### ✨ What's New
+- **Modern Windows 11 Setup & Uninstaller UI:** Replaced the older Windows prompt dialogs in `Setup.exe`, `Install.exe`, and `Uninstall.exe` with a unified dark-mode Direct2D wizard featuring clear scope cards (*Install for me only* vs. *Install for all users*), a live progress bar, and a one-click **Open Disk Cleanup** button after setup finishes.
+- **Built-in Maintenance & Uninstall Mode:** Setup now automatically shows whether the codec is already installed (including version and scope), offers **Repair / Update**, and lets you switch directly to **Uninstall**—with a scope picker if both per-user and system-wide installs exist.
+- **Consistent Portable Installer:** `Install.exe` inside the portable ZIP now uses the exact same modern wizard UI as `Setup.exe` while keeping full silent/CLI flag support and clean upgrades.
+
+**Full Changelog:** [`v1.6.0...v1.6.1`](https://github.com/felix-henry/windows-cr3-raw-codec/compare/v1.6.0...v1.6.1)
+
 ## v1.6.0
 
 Critical stability update fixing Windows Explorer crashes on `.CR3` folders and memory cards, plus reliability improvements across the codec, installers, and PowerShell updater.

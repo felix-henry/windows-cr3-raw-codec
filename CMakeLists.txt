@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CR3WICCodec VERSION 1.6.0 LANGUAGES CXX RC)
+project(CR3WICCodec VERSION 1.6.1 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "CR3WICCodec is a Windows Imaging Component (WIC) COM DLL and only supports Windows.")
@@ -196,9 +196,13 @@ foreach(_app IN ITEMS Install Uninstall)
 
     add_executable(${_app} WIN32
         ${_src}
+        tools/SetupUi.cpp
+        tools/SetupUi.h
+        tools/UninstallCore.h
         tools/Tools.rc
         tools/SetupCommon.h
         src/Guid.h
+        src/Version.h
     )
     set_target_properties(${_app} PROPERTIES
         OUTPUT_NAME "${_app}"
@@ -226,6 +230,12 @@ foreach(_app IN ITEMS Install Uninstall)
         ole32
         shell32
         advapi32
+        user32
+        gdi32
+        d2d1
+        dwrite
+        dwmapi
+        windowscodecs
     )
     if(_app STREQUAL "Install")
         target_link_libraries(${_app} PRIVATE urlmon)
@@ -248,9 +258,12 @@ if(CR3_PAYLOAD_FILE AND EXISTS "${CR3_PAYLOAD_FILE}")
     )
     add_executable(Setup WIN32
         tools/setup_app.cpp
+        tools/SetupUi.cpp
+        tools/SetupUi.h
+        tools/InstallCore.h
+        tools/UninstallCore.h
         tools/Tools.rc
         "${CMAKE_BINARY_DIR}/SetupPayload.rc"
-        tools/InstallCore.h
         tools/SetupCommon.h
         src/Guid.h
         src/Version.h
@@ -281,8 +294,13 @@ if(CR3_PAYLOAD_FILE AND EXISTS "${CR3_PAYLOAD_FILE}")
         ole32
         shell32
         advapi32
+        user32
+        gdi32
+        d2d1
+        dwrite
+        dwmapi
+        windowscodecs
         urlmon
-        comctl32
         cabinet
     )
 endif()
