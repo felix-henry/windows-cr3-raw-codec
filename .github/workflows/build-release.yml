@@ -66,7 +66,7 @@ jobs:
             exit 0
           }
 
-          $docsOnlyPattern = '^([^/]+\.md|docs/.+\.(md|jpg|jpeg|png|webp|gif|svg)|LICENSE|\.gitignore|\.gitattributes)$'
+          $docsOnlyPattern = '^([^/]+\.md|docs/.+\.(md|jpg|jpeg|png|webp|gif|svg)|\.github/ISSUE_TEMPLATE/.+|LICENSE|\.gitignore|\.gitattributes)$'
           $nonDocs = @()
           foreach ($file in $changed) {
             $norm = ($file -replace '\\', '/').Trim()

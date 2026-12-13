@@ -1,0 +1,116 @@
+name: Bug Report
+description: Report a rendering, crash, thumbnail, orientation, or installer bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what went wrong.
+      placeholder: e.g. Portrait-oriented .CR3 images are displayed sideways in landscape orientation.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: where
+    attributes:
+      label: Where does it occur?
+      description: Select all places where you observe the issue.
+      options:
+        - label: Windows File Explorer thumbnails
+        - label: Windows File Explorer Preview Pane (Alt + P)
+        - label: Windows Photos (Store app)
+        - label: Classic Win32 photo viewer (e.g. Windows Photo Viewer, IrfanView, FastStone)
+        - label: Setup / Installer / Uninstaller
+        - label: Other (please mention below)
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: To Reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Open a folder containing .CR3 files in Windows File Explorer.
+        2. View the generated thumbnails or open the full image.
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: A clear and concise description of what you expected to happen.
+      placeholder: e.g. Portrait .CR3 photos should respect EXIF orientation and render upright.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Windows Version
+      options:
+        - Windows 11
+        - Windows 10 (1809 or newer)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - x64 (Intel / AMD)
+        - ARM64 (Snapdragon)
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Codec Version
+      description: Version shown in Settings -> Apps, Setup title, or release tag.
+      placeholder: e.g. v1.6.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: Install Mode
+      options:
+        - Setup (.exe) — For all users
+        - Setup (.exe) — For current user
+        - Portable ZIP (Install.exe / install.ps1)
+        - Built from source
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: camera
+    attributes:
+      label: Camera Model
+      placeholder: e.g. Canon EOS R6 Mark III
+    validations:
+      required: true
+
+  - type: textarea
+    id: registry_and_cache
+    attributes:
+      label: Optional Registry Settings & Cache Info
+      description: Mention any HKCU/HKLM\SOFTWARE\CR3WICCodec settings you changed (e.g. FastEmbeddedThumb, OutputBps, ColorSpace), camera Auto Rotate setting, or whether you cleared the Windows thumbnail cache via cleanmgr.exe.
+      placeholder: Default settings; thumbnail cache cleared via Disk Cleanup (cleanmgr.exe).
+    validations:
+      required: false
+
+  - type: textarea
+    id: samples
+    attributes:
+      label: Sample .CR3 / Screenshots
+      description: Drag and drop screenshots here. GitHub does not allow raw .CR3 uploads directly—please zip an affected sample .CR3 or share a download link (Google Drive, Dropbox, WeTransfer, etc.).
+    validations:
+      required: false

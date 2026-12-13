@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Troubleshooting Wiki
+    url: https://github.com/felix-henry/windows-cr3-raw-codec/wiki
+    about: Check registry tuning, Windows Photos notes, and thumbnail cache troubleshooting first.
+  - name: Releases & Downloads
+    url: https://github.com/felix-henry/windows-cr3-raw-codec/releases
+    about: Make sure you are running the latest release before reporting a bug.

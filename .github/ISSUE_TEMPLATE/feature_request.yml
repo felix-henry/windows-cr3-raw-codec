@@ -1,0 +1,29 @@
+name: Feature / Camera Request
+description: Suggest an improvement, new option, or camera model support
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature or Camera Request
+      description: Describe the feature, setting, or Canon camera model you would like supported.
+      placeholder: e.g. Add support or verification for Canon EOS ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Why would this be helpful?
+      description: Describe your workflow or why this change would help.
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional Context / Sample Files
+      description: Links to documentation, CC0 sample .CR3 files (zipped or cloud link), or screenshots if applicable.
+    validations:
+      required: false
